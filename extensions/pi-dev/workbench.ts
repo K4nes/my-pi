@@ -61,6 +61,7 @@ async function createCheckpoint(
 	state: DevState,
 	label: string,
 ): Promise<void> {
+	await ctx.waitForIdle();
 	const repo = await git(pi, ctx, ["rev-parse", "--is-inside-work-tree"], 5_000);
 	if (repo.code !== 0 || repo.stdout.trim() !== "true") {
 		ctx.ui.notify("Not inside a git work tree; checkpoint skipped.", "warning");
@@ -68,7 +69,11 @@ async function createCheckpoint(
 	}
 	const created = await git(pi, ctx, ["stash", "create", label ? `pi-dev: ${label}` : "pi-dev checkpoint"]);
 	const sha = created.stdout.trim();
-	if (created.code !== 0 || !sha) {
+	if (created.code !== 0) {
+		ctx.ui.notify(`Could not create checkpoint: ${created.stderr.trim() || `git exited with ${created.code}`}`, "error");
+		return;
+	}
+	if (!sha) {
 		ctx.ui.notify("No tracked changes to checkpoint (untracked files are not captured).", "info");
 		return;
 	}
@@ -117,7 +122,7 @@ async function rewind(
 		return;
 	}
 	const raw = args.trim();
-	const index = raw && raw !== "latest" ? Number.parseInt(raw, 10) : state.checkpoints.length;
+	const index = !raw || raw === "latest" ? state.checkpoints.length : /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
 	if (!Number.isSafeInteger(index) || index < 1 || index > state.checkpoints.length) {
 		ctx.ui.notify(`Usage: /rewind [1-${state.checkpoints.length}]`, "warning");
 		return;
@@ -134,6 +139,7 @@ async function rewind(
 	);
 	if (!ok) return;
 
+	await ctx.waitForIdle();
 	const status = await git(pi, ctx, ["status", "--porcelain"], 10_000);
 	let preRewind: string | undefined;
 	if (status.code === 0 && status.stdout.trim()) {
@@ -189,7 +195,10 @@ async function diffPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void>
 		if (status.stdout.trim()) addBlock(lines, status.stdout, (line) => theme.fg("muted", line));
 		else lines.push(theme.fg("dim", "  clean"));
 		lines.push("", theme.fg("accent", "Unstaged"));
-		if (diff.stdout.trim()) addBlock(lines, diff.stdout, (line) => theme.fg("muted", line));
+		if (diff.code !== 0) {
+			// A repository without commits has no HEAD; say so instead of "none".
+			lines.push(theme.fg("warning", `  ${diff.stderr.trim().split("\n")[0] || `git diff exited with ${diff.code}`}`));
+		} else if (diff.stdout.trim()) addBlock(lines, diff.stdout, (line) => theme.fg("muted", line));
 		else lines.push(theme.fg("dim", "  none"));
 		if (staged.stdout.trim()) {
 			lines.push("", theme.fg("accent", "Staged"));
@@ -268,7 +277,9 @@ async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext, state: DevSta
 	else {
 		if (status.stdout.trim()) addBlock(lines, status.stdout, (line) => theme.fg("muted", line));
 		else lines.push(theme.fg("dim", "  clean"));
-		if (diff.stdout.trim()) {
+		if (diff.code !== 0) {
+			lines.push("", theme.fg("warning", diff.stderr.trim().split("\n")[0] || `git diff exited with ${diff.code}`));
+		} else if (diff.stdout.trim()) {
 			lines.push("");
 			addBlock(lines, diff.stdout, (line) => theme.fg("dim", line));
 		}
@@ -381,6 +392,10 @@ export function registerWorkbench(pi: ExtensionAPI, state: DevState): void {
 
 	pi.on("agent_start", async () => {
 		state.agentStartedAt = Date.now();
+	});
+
+	pi.on("session_shutdown", async () => {
+		state.agentStartedAt = undefined;
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
