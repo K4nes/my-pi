@@ -574,18 +574,42 @@ async function configureSubagents(ctx: ExtensionContext): Promise<void> {
 	}
 }
 
+function gitErrorLine(result: { code: number; stderr: string }, fallback: string): string {
+	const line = result.stderr
+		.split("\n")
+		.map((entry) => entry.trim())
+		.find(Boolean);
+	return (line ?? fallback).replace(/^(fatal|error|warning):\s*/i, "");
+}
+
 async function workingTreeDiff(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	signal: AbortSignal | undefined,
 ): Promise<string> {
-	const diff = await pi.exec("git", ["diff", "--no-color", "--no-ext-diff", "HEAD"], {
-		cwd: ctx.cwd,
-		timeout: 15_000,
-		signal,
-	});
 	const status = await pi.exec("git", ["status", "--short"], { cwd: ctx.cwd, timeout: 5_000, signal });
-	const body = [status.stdout.trim() ? `Status:\n${status.stdout.trim()}` : "", diff.stdout.trim()]
+	if (status.code !== 0) {
+		// Silence here would tell the reviewer the tree is clean when git never ran.
+		return `(no working-tree snapshot: ${gitErrorLine(status, `git status exited with code ${status.code}`)})`;
+	}
+	const diffOptions = { cwd: ctx.cwd, timeout: 15_000, signal };
+	let diff = await pi.exec("git", ["diff", "--no-color", "--no-ext-diff", "HEAD"], diffOptions);
+	const warnings: string[] = [];
+	if (diff.code !== 0) {
+		// A repository without commits has no HEAD, so fall back to the index diff.
+		warnings.push(
+			`Warning: \`git diff HEAD\` failed with code ${diff.code}: ${gitErrorLine(diff, "unknown error")}`,
+		);
+		diff = await pi.exec("git", ["diff", "--no-color", "--no-ext-diff"], diffOptions);
+		if (diff.code !== 0) {
+			warnings.push(`Warning: \`git diff\` failed with code ${diff.code}: ${gitErrorLine(diff, "unknown error")}`);
+		}
+	}
+	const body = [
+		warnings.join("\n"),
+		status.stdout.trim() ? `Status:\n${status.stdout.trim()}` : "",
+		diff.stdout.trim(),
+	]
 		.filter(Boolean)
 		.join("\n\n");
 	return body ? clip(body, 30_000) : "(working tree is clean)";
@@ -770,12 +794,17 @@ async function runTask(
 			});
 			return;
 		}
+		const output = partial.text || "(no final text)";
+		const truncated =
+			partial.stopReason === "length"
+				? "\n\n[output truncated: the subagent reached its output token limit]"
+				: "";
 		finish({
 			agent: request.agent,
 			model,
 			task: request.task,
 			status: "completed",
-			output: clip(partial.text || "(no final text)", 24_000),
+			output: `${clip(output, 24_000)}${truncated}`,
 			error: undefined,
 			toolCalls: partial.toolCalls,
 			usage: partial.usage,
@@ -811,7 +840,11 @@ function formatResult(result: AgentResult): string {
 		? ` · ↑${result.usage.input} ↓${result.usage.output}`
 		: "";
 	const header = `## ${result.agent}${result.model ? ` · ${result.model}` : ""} · ${result.status} · ${seconds}s${usage}`;
-	const body = result.output || result.error || "(no output)";
+	// A failed run with partial text used to hide the reason it failed.
+	const body =
+		result.status === "completed"
+			? result.output || "(no output)"
+			: [result.error, result.output].filter(Boolean).join("\n\n") || "(no output)";
 	return `${header}\n\n${body}`;
 }
 
