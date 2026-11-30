@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+
+# Never commit credentials or session data
+auth.json
+mcp-auth.json
+models.json
+*.jsonl
+.env
+.env.*
+*.pem
+*.key
