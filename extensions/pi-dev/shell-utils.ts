@@ -1,7 +1,7 @@
 export type BashRisk = "safe" | "dangerous" | "catastrophic";
 
 const CATASTROPHIC_PATTERNS = [
-	/\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+)+(?:\/|~|\$HOME)(?:\s|$)/,
+	/\brm\s+(?:(?:-{1,2}[a-zA-Z-]*[rf][a-zA-Z-]*|--)\s+)+(?:\/|~|\$HOME)(?:\s|$)/,
 	/\bmkfs(?:\.[a-z0-9]+)?\b/i,
 	/\bdd\b[^\n]*\bof=\/dev\/(?:sd|nvme|hd|vd|mmcblk)/i,
 	/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
@@ -35,8 +35,13 @@ const DANGEROUS_PATTERNS = [
 ];
 
 export function classifyBashCommand(command: string): BashRisk {
-	const normalized = command.replace(/\s+/g, " ").trim();
-	if (CATASTROPHIC_PATTERNS.some((pattern) => pattern.test(normalized))) return "catastrophic";
-	if (DANGEROUS_PATTERNS.some((pattern) => pattern.test(normalized))) return "dangerous";
+	// Newlines separate commands. Collapsing them first let a second-line `dd` pass as safe.
+	const lines = command
+		.split("\n")
+		.map((line) => line.replace(/[ \t]+/g, " ").trim())
+		.filter(Boolean);
+	const any = (patterns: RegExp[]) => lines.some((line) => patterns.some((pattern) => pattern.test(line)));
+	if (any(CATASTROPHIC_PATTERNS)) return "catastrophic";
+	if (any(DANGEROUS_PATTERNS)) return "dangerous";
 	return "safe";
 }

@@ -68,7 +68,10 @@ async function fetchPublic(
 
 async function readBody(response: Response): Promise<{ text: string; contentType: string }> {
 	const length = Number(response.headers.get("content-length") ?? 0);
-	if (length > MAX_BODY) throw new Error(`Response is too large (${length} bytes; limit ${MAX_BODY}).`);
+	if (length > MAX_BODY) {
+		await response.body?.cancel();
+		throw new Error(`Response is too large (${length} bytes; limit ${MAX_BODY}).`);
+	}
 	const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
 	if (!response.body) return { text: "", contentType };
 
@@ -108,11 +111,15 @@ async function search(query: string, maxResults: number, signal: AbortSignal | u
 		if (signal?.aborted) throw new Error("Search aborted.");
 		try {
 			const { response } = await fetchPublic(new URL(attempt.url), signal, "text/html,application/xhtml+xml");
-			if (!response.ok) continue;
+			if (!response.ok) {
+				await response.body?.cancel();
+				continue;
+			}
 			const { text } = await readBody(response);
 			const results = attempt.parse(text, maxResults);
 			if (results.length > 0) return results;
-		} catch {
+		} catch (error) {
+			if (signal?.aborted) throw error;
 			// Try the next endpoint; the caller reports a single failure.
 		}
 	}
@@ -160,14 +167,15 @@ export function registerWeb(pi: ExtensionAPI): void {
 				throw new Error(`HTTP ${response.status} ${response.statusText} from ${finalUrl.href}\n\n${truncateText(text, 2_000)}`);
 			}
 			const header = `${title || finalUrl.hostname}\n${finalUrl.href}\n\n`;
+			const body = truncateText(text, maxChars);
 			return {
-				content: [{ type: "text", text: header + truncateText(text, maxChars) }],
+				content: [{ type: "text", text: header + body }],
 				details: {
 					url: finalUrl.href,
 					status: response.status,
 					contentType,
 					title,
-					characters: text.length,
+					characters: body.length,
 				},
 			};
 		},
