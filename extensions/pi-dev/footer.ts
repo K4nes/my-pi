@@ -34,12 +34,24 @@ function contextBadge(theme: Theme, ctx: ExtensionContext): string {
 	return theme.fg("muted", "ctx ") + bar + theme.fg(color, ` ${percent}%`) + theme.fg("dim", tokens);
 }
 
-function sessionUsage(ctx: ExtensionContext): { cost: number; input: number; output: number; rate: number | undefined } {
+interface UsageSnapshot {
+	cost: number;
+	input: number;
+	output: number;
+	rate: number | undefined;
+}
+
+let usageCache: { key: string; value: UsageSnapshot } | undefined;
+
+function sessionUsage(ctx: ExtensionContext): UsageSnapshot {
+	const key = ctx.sessionManager.getLeafId() ?? "";
+	if (usageCache?.key === key) return usageCache.value;
+	const branch = ctx.sessionManager.getBranch();
 	let cost = 0;
 	let input = 0;
 	let output = 0;
 	let rate: number | undefined;
-	for (const entry of ctx.sessionManager.getBranch()) {
+	for (const entry of branch) {
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		const usage = entry.message.usage;
 		cost += usage?.cost?.total ?? 0;
@@ -52,7 +64,8 @@ function sessionUsage(ctx: ExtensionContext): { cost: number; input: number; out
 			rate = generated / (duration / 1000);
 		}
 	}
-	return { cost, input, output, rate };
+	usageCache = { key, value: { cost, input, output, rate } };
+	return usageCache.value;
 }
 
 export function installFooter(ctx: ExtensionContext, state: DevState): void {
@@ -78,7 +91,7 @@ export function installFooter(ctx: ExtensionContext, state: DevState): void {
 
 				let badges = "";
 				if (state.permissionMode === "strict" || state.permissionMode === "auto") {
-					badges += ` ${theme.fg(state.permissionMode === "strict" ? "warning" : "violet", state.permissionMode)}`;
+					badges += ` ${theme.fg(state.permissionMode === "strict" ? "warning" : "accent", state.permissionMode)}`;
 				}
 				const todoDone = state.todos.filter((todo) => todo.status === "done").length;
 				if (state.todos.length > 0) {

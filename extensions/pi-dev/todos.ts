@@ -133,8 +133,8 @@ async function listPanel(ctx: ExtensionContext, state: DevState): Promise<void> 
 }
 
 function parseId(value: string | undefined): number | undefined {
-	if (!value) return undefined;
-	const id = Number.parseInt(value, 10);
+	if (!value || !/^\d+$/.test(value)) return undefined;
+	const id = Number(value);
 	return Number.isSafeInteger(id) && id > 0 ? id : undefined;
 }
 
@@ -177,6 +177,7 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 						isError: true,
 					};
 				}
+				let added = 0;
 				for (const addition of additions) {
 					const text = addition.text.trim();
 					if (!text) continue;
@@ -186,10 +187,11 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 						status: "pending",
 						phase: addition.phase?.trim() || params.phase?.trim() || "Tasks",
 					});
+					added++;
 				}
 				change();
 				return {
-					content: [{ type: "text", text: `Added ${additions.length} todo(s).\n${describe(state)}` }],
+					content: [{ type: "text", text: `Added ${added} todo(s).\n${describe(state)}` }],
 					details: details("add", state),
 				};
 			}
@@ -323,7 +325,7 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 		description: "Show tasks, or add/start/done/remove/clear one",
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
-			if (!trimmed) {
+			if (!trimmed || trimmed === "list") {
 				await listPanel(ctx, state);
 				return;
 			}
@@ -351,7 +353,7 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 			}
 			const id = parseId(rest[0]);
 			if (!["start", "done", "remove"].includes(verb) || id === undefined) {
-				ctx.ui.notify("Usage: /todos [add <text>|start <id>|done <id>|remove <id>|clear]", "warning");
+				ctx.ui.notify("Usage: /todos [list|add <text>|start <id>|done <id>|remove <id>|clear]", "warning");
 				return;
 			}
 			const todo = state.todos.find((item) => item.id === id);

@@ -24,7 +24,7 @@ export async function showPanel(ctx: ExtensionContext, title: string, body: stri
 
 		const render = (width: number): string[] => {
 			if (cachedLines && cachedWidth === width && cachedOffset === offset) return cachedLines;
-			const innerWidth = Math.max(20, width - 2);
+			const innerWidth = Math.max(1, width - 2);
 			const maxOffset = Math.max(0, body.length - MAX_VISIBLE_LINES);
 			offset = Math.min(offset, maxOffset);
 			const visible = body.slice(offset, offset + MAX_VISIBLE_LINES);

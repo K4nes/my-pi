@@ -64,6 +64,10 @@ function resolveTarget(raw: string, cwd: string): OpenTarget | null {
 			return null;
 		}
 	}
+	if (/^[a-z]:[\\/]/i.test(value)) {
+		const path = existingFile(value, cwd);
+		if (path) return { kind: "file", target: path, display: path };
+	}
 	if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
 
 	const path = existingFile(value, cwd);
@@ -133,7 +137,7 @@ function collectTargets(ctx: ExtensionContext): OpenTarget[] {
 async function chooseTarget(ctx: ExtensionContext): Promise<OpenTarget | undefined> {
 	const targets = collectTargets(ctx);
 	if (targets.length === 1) return targets[0];
-	if (targets.length > 1) {
+	if (targets.length > 1 && ctx.hasUI) {
 		const labels = targets.map(
 			(target, index) => `${index + 1}. ${target.kind === "url" ? "URL" : "File"} · ${target.display}`,
 		);
@@ -167,10 +171,19 @@ async function openExternal(target: OpenTarget): Promise<void> {
 	const { command, args } = launcher(target);
 	const { promise, resolve, reject } = Promise.withResolvers<void>();
 	const child = spawn(command, args, { stdio: "ignore", detached: true, cwd: "/" });
-	child.once("error", reject);
-	child.once("spawn", () => {
+	let timer: NodeJS.Timeout | undefined;
+	const settle = (error?: Error) => {
+		if (timer) clearTimeout(timer);
 		child.unref();
-		resolve();
+		if (error) reject(error);
+		else resolve();
+	};
+	// Some launchers stay attached to the app they start; report a failure fast, then stop waiting.
+	timer = setTimeout(() => settle(), 3_000);
+	child.once("error", (error) => settle(error));
+	child.once("exit", (code, signal) => {
+		if (code === 0) settle();
+		else settle(new Error(`${command} exited with ${signal ?? `code ${code}`}`));
 	});
 	await promise;
 }

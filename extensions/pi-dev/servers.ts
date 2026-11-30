@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, relative } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { MenuPanel, type MenuAction, type MenuItem } from "./subagent.ts";
 
@@ -131,7 +131,7 @@ function isInside(base: string, path: string): boolean {
 	if (!path) return false;
 	if (path === base) return true;
 	const rel = relative(base, path);
-	return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+	return rel.length > 0 && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 function displayPath(base: string, cwd: string): string {

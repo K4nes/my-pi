@@ -40,7 +40,7 @@ and set `"theme": "pi-dev"` in `~/.pi/agent/settings.json`.
 | Command                                         | What it does                                        |
 | ----------------------------------------------- | --------------------------------------------------- |
 | `/pi-dev`                                       | Shows every command and shortcut.                   |
-| `/todos [add\|start\|done\|remove\|clear]`      | Shows or changes the task list.                     |
+| `/todos [list\|add\|start\|done\|remove\|clear]` | Shows or changes the task list.                  |
 | `/subagents`                                    | Chooses the model and the effort for each subagent. |
 | `/permissions [full\|ask\|auto\|strict\|reset]` | Changes the command guard.                          |
 | `/checkpoint [label]`                           | Saves a snapshot of tracked files.                  |

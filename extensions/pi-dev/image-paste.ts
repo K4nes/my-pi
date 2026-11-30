@@ -42,7 +42,7 @@ function readImage(path: string): { data: string; mimeType: string } | null {
 }
 
 function supportsImages(ctx: ExtensionContext): boolean {
-	return ctx.model?.input.includes("image") ?? true;
+	return ctx.model?.input.includes("image") === true;
 }
 
 class ImagePasteEditor extends CustomEditor {
@@ -121,6 +121,7 @@ function transformInput(
 	for (const [token, image] of pastedImages) {
 		if (!text.includes(token)) continue;
 		if (attach(image.path)) {
+			pastedImages.delete(token);
 			changed = true;
 		} else {
 			text = text.replaceAll(token, image.path);

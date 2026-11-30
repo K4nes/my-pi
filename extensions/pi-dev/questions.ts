@@ -81,7 +81,7 @@ class QuestionPanel implements Component {
 	}
 
 	render(width: number): readonly string[] {
-		const panelWidth = Math.min(Math.max(4, width), PANEL_MAX_WIDTH);
+		const panelWidth = Math.max(1, Math.min(width, PANEL_MAX_WIDTH));
 		if (this.cacheLines && this.cacheWidth === width && this.cacheSelected === this.selected) {
 			return this.cacheLines;
 		}
@@ -199,7 +199,9 @@ export function registerQuestions(pi: ExtensionAPI): void {
 		],
 		parameters: AskParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const options = params.options?.map((option) => option.trim()).filter(Boolean) ?? [];
+			const options = (params.options ?? [])
+				.filter((option) => optionView(option).label.length > 0)
+				.map((option) => option.trim());
 			const details = { question: params.question, options, answer: undefined as string | undefined };
 
 			if (!ctx.hasUI) {
