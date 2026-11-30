@@ -131,12 +131,10 @@ class QuestionPanel implements Component {
 		lines.push(row(`  ${theme.fg("dim", "↑↓ navigate  enter select  esc/ctrl+c cancel")}`));
 		lines.push(theme.fg("borderMuted", `╰${"─".repeat(innerWidth)}╯`));
 
-		const leftPad = Math.max(0, Math.floor((width - panelWidth) / 2));
-		const padded = leftPad > 0 ? lines.map((line) => " ".repeat(leftPad) + line) : lines;
 		this.cacheWidth = width;
 		this.cacheSelected = this.selected;
-		this.cacheLines = padded;
-		return padded;
+		this.cacheLines = lines;
+		return lines;
 	}
 
 	private select(index: number): void {
