@@ -25,9 +25,10 @@ import {
 /**
  * Per-line tool rows.
  *
- * Every tool call is one compact line, and every thinking/text run of an
- * assistant message that called tools is one compact reasoning line. Clicking a
- * line expands that line only; clicking it again collapses it. Expanded output
+ * Every tool call is one compact line. Text an assistant wrote before it called
+ * a tool stays readable, because it is often the answer the user needs. A
+ * thinking-only message collapses to one line instead. Clicking a line expands
+ * that line only; clicking it again collapses it. Expanded output
  * is wrapped in a labelled tab with a vertical guide so it stays visually
  * attached to its compact row. There is no group header and no ctrl+o coupling.
  *
@@ -118,18 +119,16 @@ function assistantInternals(component: AssistantMessageComponent): AssistantInte
 	return component as unknown as AssistantInternals;
 }
 
-function assistantContentSize(
+function assistantContentSizes(
 	assistant: AssistantInternals,
-): { total: number; label: string } | undefined {
+): { thinking: number; text: number } | undefined {
 	let thinking = 0;
 	let text = 0;
 	for (const block of assistant.lastMessage?.content ?? []) {
-		if (block.type === "thinking") thinking += (block.thinking ?? "").length;
-		else if (block.type === "text") text += (block.text ?? "").length;
+		if (block.type === "thinking") thinking += (block.thinking ?? "").trim().length;
+		else if (block.type === "text") text += (block.text ?? "").trim().length;
 	}
-	const total = thinking + text;
-	if (total === 0) return undefined;
-	return { total, label: thinking > 0 && text === 0 ? "thinking" : "reasoning" };
+	return thinking + text > 0 ? { thinking, text } : undefined;
 }
 
 function reasoningLines(
@@ -525,10 +524,21 @@ function installPatches(): void {
 	): readonly string[] {
 		const assistant = assistantInternals(this);
 		if (!assistant.hasToolCalls) return originalAssistantRender.call(this, width);
-		const size = assistantContentSize(assistant);
-		if (!size) return [];
+		const sizes = assistantContentSizes(assistant);
+		if (!sizes) return [];
+		// Assistant text is the answer. A tool call in the same message must not
+		// collapse it; only a thinking-only message becomes one compact row.
+		if (sizes.text > 0) return originalAssistantRender.call(this, width);
 		const expanded = detailExpanded.get(this) === true;
-		const lines: string[] = [...reasoningLines(this, size, expanded, width, assistant.outputPad + 2)];
+		const lines: string[] = [
+			...reasoningLines(
+				this,
+				{ total: sizes.thinking, label: "thinking" },
+				expanded,
+				width,
+				assistant.outputPad + 2,
+			),
+		];
 		if (expanded) lines.push(...originalAssistantRender.call(this, width));
 		return lines;
 	};
@@ -538,7 +548,8 @@ function installPatches(): void {
 		event: TuiMouseEvent,
 	): TuiMouseEventResult | undefined {
 		const assistant = assistantInternals(this);
-		if (!assistant.hasToolCalls || !assistantContentSize(assistant)) {
+		const sizes = assistant.hasToolCalls ? assistantContentSizes(assistant) : undefined;
+		if (!sizes || sizes.text > 0) {
 			return originalAssistantHandleMouse.call(this, event);
 		}
 		const click = event.type === "click" && event.button === "left";

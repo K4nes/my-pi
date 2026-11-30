@@ -68,6 +68,8 @@ Each tool call takes one line:
 
 - A click opens the full output under that line.
 - A second click closes it.
+- Text that answers a question stays readable when the same message calls a
+  tool. Only a thinking-only step collapses into a row.
 - A long command is cut with `…`. The row never wraps.
 - A failed tool keeps a red `✗`.
 
