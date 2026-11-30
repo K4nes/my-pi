@@ -172,7 +172,7 @@ function toggleAssistantDetail(component: AssistantMessageComponent): void {
 
 function oneLine(value: unknown, maxWidth: number): string {
 	const raw = typeof value === "string" ? value : (JSON.stringify(value) ?? String(value));
-	return truncateToWidth(raw.replace(/\s*\r?\n\s*/g, " ↵ ").replace(/\t/g, " "), maxWidth);
+	return truncateToWidth(raw.replace(/\s*\r?\n\s*/g, " ↵ ").replace(/\t/g, " "), maxWidth, "…");
 }
 
 function resultText(result: ToolResult): string {
@@ -485,15 +485,21 @@ function installPatches(): void {
 		const chars = block.content?.length ?? 0;
 		const size = chars >= 1_000 ? `${(chars / 1_000).toFixed(1)}k chars` : `${chars} chars`;
 		const args = block.userMessage?.trim();
-		const meta = [args ? oneLine(args, 40) : "", size, `${keyText("app.tools.expand")} expand`]
+		// Truncation inserts reset codes. Cut and strip while plain: a reset inside the
+		// line clears the row background for everything after it.
+		const name = stripTerminalSequences(block.name);
+		const summary = args ? stripTerminalSequences(oneLine(args, 40)) : "";
+		const plainMeta = [summary, size, `${keyText("app.tools.expand")} expand`]
 			.filter((part) => part.length > 0)
 			.join(" · ");
+		const room = Math.max(8, 120 - visibleWidth(`◆ skill ${name} · `));
+		const meta = stripTerminalSequences(truncateToWidth(plainMeta, room, "…"));
 		const label = theme ? theme.fg("customMessageLabel", theme.bold("◆ skill")) : "◆ skill";
-		const name = theme ? theme.fg("customMessageLabel", block.name) : block.name;
-		const line = `${label} ${name}${theme ? theme.fg("dim", ` · ${meta}`) : ` · ${meta}`}`;
+		const shownName = theme ? theme.fg("customMessageLabel", name) : name;
+		const line = `${label} ${shownName}${theme ? theme.fg("dim", ` · ${meta}`) : ` · ${meta}`}`;
 		this.clear();
 		const content = new Container();
-		content.addChild(new Text(truncateToWidth(line, 120), 0, 0));
+		content.addChild(new Text(line, 0, 0));
 		this.addChild(
 			new MouseRegion(content, (event) => {
 				if (event.type !== "click" || event.button !== "left") return undefined;
