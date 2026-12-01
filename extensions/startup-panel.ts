@@ -9,7 +9,7 @@ import {
 	visibleWidth,
 	type Color,
 } from "@earendil-works/pi-tui";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 
 const LABEL_WIDTH = "EXTENSIONS".length;
@@ -69,6 +69,19 @@ function readPromptNames(dir: string, into: Set<string>): void {
 	}
 }
 
+/** A folder counts only when it holds an entry Pi's loader would load. */
+function hasExtensionEntry(dir: string): boolean {
+	for (const name of ["index.ts", "index.js"]) {
+		if (existsSync(join(dir, name))) return true;
+	}
+	try {
+		const manifest = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+		return Array.isArray(manifest?.pi?.extensions) && manifest.pi.extensions.length > 0;
+	} catch {
+		return false;
+	}
+}
+
 function readExtensionNames(dir: string, into: Set<string>): void {
 	let entries;
 	try {
@@ -78,8 +91,10 @@ function readExtensionNames(dir: string, into: Set<string>): void {
 	}
 	for (const entry of entries) {
 		if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-		if (entry.isDirectory()) into.add(entry.name);
-		else if ([".ts", ".js", ".mjs", ".cjs"].includes(extname(entry.name))) {
+		const full = join(dir, entry.name);
+		if (entry.isDirectory()) {
+			if (hasExtensionEntry(full)) into.add(entry.name);
+		} else if ([".ts", ".js"].includes(extname(entry.name))) {
 			into.add(basename(entry.name, extname(entry.name)));
 		}
 	}
