@@ -5,9 +5,10 @@ rows, and a dark theme.
 
 It also adds a task list, subagents, and a few small helpers.
 
-The code is local TypeScript and JSON. It installs no npm packages. One folder
-per feature, so you can name the feature you mean and turn off only that one.
-See [docs/extensions.md](docs/extensions.md).
+One folder per feature. Delete a folder, and only that feature goes away. The
+folder names are the ones to use when you ask for a change.
+
+The code is local TypeScript and JSON. It installs no npm packages.
 
 ## What it looks like
 
@@ -23,24 +24,28 @@ A run shows one line per tool call, then the answer:
 
 | Part | Folder | What it does |
 | --- | --- | --- |
-| Startup panel | `startup-panel.ts` | Shows loaded resources as short rows with counts. `ctrl+o` shows every name. |
+| Startup panel | `startup-panel.ts` | Loaded resources as short rows with counts. `ctrl+o` shows every name. |
 | Status footer | `footer/` | Two lines under the editor: speed, tasks, branch, folder, model, cost, context use. |
-| Tool rows | `tool-rows/` | One line per tool call. Click a line to open the full output. |
+| Tool rows | `tool-rows/` | One line per tool call. Click a line to open its output. |
 | Tasks | `todos/` | A `todo` tool, a live list, and `/todos`. The list clears itself when all items are done. |
 | Subagents | `subagent/` | Runs a second Pi process for one task. |
 | Servers | `servers/` | `/servers` shows and stops local dev servers. |
-| Permissions | `permissions/` | `/permissions full\|ask\|auto\|strict`. |
+| Permissions | `permissions/` | `/permissions full`, `ask`, `auto`, or `strict`. |
 | Web | `web/` | `web_search` and `web_fetch`. |
 | Ask | `ask-user/` | The `ask_user` tool. |
-| Open | `open/` | `/open` and `ctrl+alt+o` open a URL or file outside Pi. |
+| Open | `open/` | `/open` and `ctrl+alt+o` open a URL or a file outside Pi. |
 | Images | `image-paste/` | `ctrl+v` pastes a clipboard image. |
-| Workbench | `workbench/` | `/checkpoint`, `/rewind`, `/diff`, `/recap`, `/doctor`, `/pi-dev`. |
-| Shared code | `shared/` | Not an extension. Types and helpers imported by the folders above. |
+| Workbench | `workbench/` | Git checkpoints and session summaries. |
+| Shared code | `shared/` | Not an extension. Types and helpers the folders import. |
 | Theme | `themes/pi-dev.json` | A dark theme with teal, violet, and amber colors. |
 
-## Install
+## Requirements
 
-Needs Pi 1.7.0, a terminal with true color, and git.
+- Pi 1.7.0
+- A terminal with true color
+- `git`
+
+## Install
 
 1. Clone this repository:
 
@@ -56,17 +61,50 @@ Needs Pi 1.7.0, a terminal with true color, and git.
 
 3. Start Pi again. Run `/doctor` to check the install.
 
-Already have this folder? Run `./install.sh` inside it. The installer copies the
-extensions and the theme, then adds two settings. It keeps your other settings.
-Run it again after `git pull` to update.
+Already have this folder? Run `./install.sh` inside it. The installer copies
+every feature folder, `shared/`, the startup panel, and the theme, then sets
+`theme` and `quietStartup`. It keeps your other settings. Run it again after
+`git pull` to update.
+
+Upgrading from the old single folder? The installer removes
+`extensions/pi-dev` for you. Old sessions still work: the task, permission, and
+checkpoint entries written by that folder are still read.
 
 ## Commands
 
-| Command | What it does |
-| --- | --- |
-| `/pi-dev` | Shows every command and shortcut. |
-| `/todos` | Shows the task list. |
-| `/doctor` | Checks the theme, the extension, the tools, and git. |
+| Command | Folder | What it does |
+| --- | --- | --- |
+| `/pi-dev` | `workbench/` | Shows every command and shortcut. |
+| `/todos [list\|add\|start\|done\|remove\|clear]` | `todos/` | Shows or changes the task list. |
+| `/subagents` | `subagent/` | Chooses the model and the effort for each subagent. |
+| `/permissions [full\|ask\|auto\|strict\|reset]` | `permissions/` | Shows or changes the command guard. |
+| `/checkpoint [label]` | `workbench/` | Saves a snapshot of tracked files. |
+| `/checkpoints` | `workbench/` | Lists the snapshots. |
+| `/rewind [n]` | `workbench/` | Stashes your work, then applies a snapshot. |
+| `/undo` | `workbench/` | Applies the newest snapshot. |
+| `/diff` | `workbench/` | Shows git status and a diff summary. |
+| `/recap` | `workbench/` | Summarizes this session: turns, tools, files, git. |
+| `/doctor` | `workbench/` | Checks the theme, the folders, the tools, and git. |
+| `/open [url\|path]` | `open/` | Opens a link or a file. Shortcut: `ctrl+alt+o`. |
+| `/servers [all]` | `servers/` | Shows or stops local dev servers. |
+
+## Turn one feature off
+
+Remove its folder from `~/.pi/agent/extensions/`, then run `/reload` or start Pi
+again. Keep `shared/` while any other folder remains.
+
+```bash
+rm -rf ~/.pi/agent/extensions/footer      # Pi's own footer comes back
+rm -rf ~/.pi/agent/extensions/tool-rows   # Pi's own tool boxes come back
+```
+
+`footer/` and `tool-rows/` change how Pi draws. If a Pi upgrade breaks a
+message, remove `tool-rows/` first.
+
+## Docs
+
+[docs/extensions.md](docs/extensions.md) lists each folder, its commands and
+tools, how the folders share session state, and how to add a new feature folder.
 
 ## Remove
 
@@ -74,7 +112,7 @@ Run it again after `git pull` to update.
 ~/my-pi/uninstall.sh
 ```
 
-It deletes the files it copied and sets `"theme"` back to `"system"` and
+It deletes every folder it copied and sets `"theme"` back to `"system"` and
 `"quietStartup"` back to `false`.
 
 ## License

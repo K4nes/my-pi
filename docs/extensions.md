@@ -29,7 +29,7 @@ folders import it.
 | `footer/` | — | — | Replaces the footer and the window title. |
 | `tool-rows/` | — | — | One line per tool call; patches the message renderers. |
 | `todos/` | `/todos` | `todo` | List above the editor; todo watchdog. |
-| `subagent/` | `/subagents` | `subagent` | Runs a second Pi process. Also holds the shared menu panel. |
+| `subagent/` | `/subagents` | `subagent` | Runs a second Pi process. |
 | `servers/` | `/servers` | — | Tracks dev servers on `tool_call` and `agent_settled`. |
 | `permissions/` | `/permissions` | — | Guards `tool_call`. |
 | `web/` | — | `web_search`, `web_fetch` | — |
@@ -172,3 +172,52 @@ again. Nothing else breaks:
 - Removing `workbench/` removes the git commands and `/doctor`.
 
 Keep `shared/` while any other folder remains.
+
+## Add a feature folder
+
+1. Create `extensions/<name>/index.ts` with a default export:
+
+   ```ts
+   import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+   export default function name(pi: ExtensionAPI): void {
+   	pi.registerCommand("name", { description: "…", handler: async (_args, ctx) => {} });
+   }
+   ```
+
+2. Import shared code with a relative path, for example
+   `import { readSessionState } from "../shared/session-state.ts";`.
+3. Add the folder name to `extensions=...` in `install.sh` and `uninstall.sh`.
+4. Add a row to the tables in this file and in `README.md`.
+5. Install it: `./install.sh`, then `/reload`.
+
+Rules that keep the folders independent:
+
+- Do not keep session-visible state only in memory. Persist it with
+  `pi.appendEntry()` and restore it from the branch in `session_start`, or the
+  next reader (footer, `/recap`, `/doctor`) will not see it.
+- Do not rely on another folder's load order. `session_start` runs after every
+  factory returns, so each folder can restore its own slice there.
+- One `pi.events` channel is available for push-style updates, but the folders
+  here do not need it: they read from the branch.
+
+## Verify the install
+
+Run `/doctor` inside Pi. It checks the theme, that every folder is present, that
+the tools registered, and that git answers.
+
+From a shell, list what loaded and which file registered it:
+
+```bash
+{ printf '%s\n' '{"id":"c","type":"get_commands"}'; sleep 3; } \
+| pi --mode rpc --no-session \
+| jq -r 'select(.id=="c") | .data.commands[] | select(.source=="extension") | "\(.name)\t\(.sourceInfo.path)"'
+```
+
+Expected paths: `open/index.ts`, `permissions/index.ts`, `servers/index.ts`,
+`subagent/index.ts`, `todos/index.ts`, and `workbench/index.ts` for
+`checkpoint`, `checkpoints`, `diff`, `doctor`, `pi-dev`, `recap`, `rewind`, and
+`undo`.
+
+A broken folder does not stop Pi. It fails on its own, and its commands and tools
+are the ones that disappear from `/doctor`.
