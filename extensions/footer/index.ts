@@ -1,8 +1,20 @@
-import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { basename } from "node:path";
-import type { DevState } from "./state.ts";
-import { padBetween } from "./ui.ts";
+import { readSessionState, type PermissionMode, type TodoItem } from "../shared/session-state.ts";
+import { padBetween } from "../shared/ui.ts";
+
+let refreshFooter: (() => void) | undefined;
+let badges: { leafId: string; todos: TodoItem[]; permissionMode: PermissionMode } | undefined;
+
+/** Todo and permission badges come from the branch, so the footer needs no other extension. */
+function sessionBadges(ctx: ExtensionContext): { todos: TodoItem[]; permissionMode: PermissionMode } {
+	const leafId = ctx.sessionManager.getLeafId() ?? "";
+	if (badges?.leafId === leafId) return badges;
+	const state = readSessionState(ctx);
+	badges = { leafId, todos: state.todos, permissionMode: state.permissionMode };
+	return badges;
+}
 
 function formatTokens(count: number): string {
 	if (count < 1_000) return `${count}`;
@@ -68,18 +80,16 @@ function sessionUsage(ctx: ExtensionContext): UsageSnapshot {
 	return usageCache.value;
 }
 
-export function installFooter(ctx: ExtensionContext, state: DevState): void {
-	if (ctx.mode !== "tui") return;
-
+function installFooter(ctx: ExtensionContext): void {
 	ctx.ui.setFooter((tui, theme, footerData) => {
 		const onBranchChange = footerData.onBranchChange(() => tui.requestRender());
 		const refresh = () => tui.requestRender();
-		state.refresh = refresh;
+		refreshFooter = refresh;
 
 		return {
 			dispose() {
 				onBranchChange();
-				if (state.refresh === refresh) state.refresh = undefined;
+				if (refreshFooter === refresh) refreshFooter = undefined;
 			},
 			invalidate() {},
 			render(width: number): string[] {
@@ -88,22 +98,23 @@ export function installFooter(ctx: ExtensionContext, state: DevState): void {
 				const model = ctx.model?.id ?? "no model";
 				const thinking = ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : "";
 				const usage = sessionUsage(ctx);
+				const current = sessionBadges(ctx);
 
-				let badges = "";
-				if (state.permissionMode === "strict" || state.permissionMode === "auto") {
-					badges += ` ${theme.fg(state.permissionMode === "strict" ? "warning" : "accent", state.permissionMode)}`;
+				let leftTopBadges = "";
+				if (current.permissionMode === "strict" || current.permissionMode === "auto") {
+					leftTopBadges += ` ${theme.fg(current.permissionMode === "strict" ? "warning" : "accent", current.permissionMode)}`;
 				}
-				const todoDone = state.todos.filter((todo) => todo.status === "done").length;
-				if (state.todos.length > 0) {
-					const color = todoDone === state.todos.length ? "success" : "muted";
-					badges += ` ${theme.fg(color, `☑ ${todoDone}/${state.todos.length}`)}`;
+				const todoDone = current.todos.filter((todo) => todo.status === "done").length;
+				if (current.todos.length > 0) {
+					const color = todoDone === current.todos.length ? "success" : "muted";
+					leftTopBadges += ` ${theme.fg(color, `☑ ${todoDone}/${current.todos.length}`)}`;
 				}
 
 				const rateLabel =
 					usage.rate === undefined
 						? theme.fg("dim", formatRate(undefined))
 						: theme.fg("accent", theme.bold(formatRate(usage.rate)));
-				const leftTop = rateLabel + badges;
+				const leftTop = rateLabel + leftTopBadges;
 				const modelLabel = theme.fg("muted", model) + (thinking ? theme.fg("dim", ` · ${thinking}`) : "");
 				const costLabel = theme.fg("dim", ` · ${formatCost(usage.cost)}`);
 				const rightTop = modelLabel + costLabel;
@@ -134,4 +145,26 @@ export function installFooter(ctx: ExtensionContext, state: DevState): void {
 	});
 
 	ctx.ui.setTitle(`π dev · ${basename(ctx.cwd) || ctx.cwd}`);
+}
+
+export default function footer(pi: ExtensionAPI): void {
+	pi.on("session_start", async (_event, ctx) => {
+		if (ctx.mode !== "tui") return;
+		badges = undefined;
+		installFooter(ctx);
+	});
+
+	pi.on("session_tree", async () => {
+		badges = undefined;
+		refreshFooter?.();
+	});
+
+	pi.on("model_select", async () => refreshFooter?.());
+	pi.on("thinking_level_select", async () => refreshFooter?.());
+
+	pi.on("session_shutdown", async () => {
+		refreshFooter = undefined;
+		badges = undefined;
+		usageCache = undefined;
+	});
 }

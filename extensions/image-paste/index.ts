@@ -140,7 +140,7 @@ function transformInput(
 	return { text, images: imagesOut, changed };
 }
 
-export function registerImagePaste(pi: ExtensionAPI): void {
+export default function imagePaste(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		pastedImages.clear();
 		nextImageId = 1;

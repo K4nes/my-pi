@@ -3,13 +3,25 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
-	clearCompletedTodos,
-	type DevState,
-	refreshFooter,
+	readSessionState,
 	saveTodos,
 	type TodoItem,
-} from "./state.ts";
-import { showPanel } from "./ui.ts";
+} from "../shared/session-state.ts";
+import { showPanel } from "../shared/ui.ts";
+
+interface TodoState {
+	todos: TodoItem[];
+	nextTodoId: number;
+}
+
+const state: TodoState = { todos: [], nextTodoId: 1 };
+
+function clearCompletedTodos(target: TodoState): boolean {
+	if (target.todos.length === 0 || target.todos.some((todo) => todo.status !== "done")) return false;
+	target.todos = [];
+	target.nextTodoId = 1;
+	return true;
+}
 
 interface TodoDetails {
 	action: string;
@@ -34,7 +46,7 @@ const TodoParams = Type.Object({
 	),
 });
 
-function describe(state: DevState): string {
+function describe(): string {
 	if (state.todos.length === 0) return "No todos.";
 	const done = state.todos.filter((todo) => todo.status === "done").length;
 	return state.todos
@@ -43,7 +55,7 @@ function describe(state: DevState): string {
 		.concat(`\n\n${done}/${state.todos.length} complete`);
 }
 
-function details(action: string, state: DevState, error?: string): TodoDetails {
+function details(action: string, error?: string): TodoDetails {
 	return {
 		action,
 		todos: state.todos.map((todo) => ({ ...todo })),
@@ -52,10 +64,9 @@ function details(action: string, state: DevState, error?: string): TodoDetails {
 	};
 }
 
-function afterChange(ctx: ExtensionContext, state: DevState): boolean {
+function afterChange(ctx: ExtensionContext): boolean {
 	const cleared = clearCompletedTodos(state);
-	renderTodoWidget(ctx, state);
-	refreshFooter(state);
+	renderTodoWidget(ctx);
 	return cleared;
 }
 
@@ -69,7 +80,7 @@ function grouped(todos: TodoItem[]): Array<{ phase: string; items: TodoItem[] }>
 	return [...groups].map(([phase, items]) => ({ phase, items }));
 }
 
-export function renderTodoWidget(ctx: ExtensionContext, state: DevState): void {
+export function renderTodoWidget(ctx: ExtensionContext): void {
 	if (!ctx.hasUI) return;
 	const { theme } = ctx.ui;
 	const lines: string[] = [];
@@ -102,7 +113,7 @@ export function renderTodoWidget(ctx: ExtensionContext, state: DevState): void {
 	ctx.ui.setWidget("pi-dev-todos", lines.length > 0 ? lines : undefined);
 }
 
-async function listPanel(ctx: ExtensionContext, state: DevState): Promise<void> {
+async function listPanel(ctx: ExtensionContext): Promise<void> {
 	const lines: string[] = [];
 	const done = state.todos.filter((todo) => todo.status === "done").length;
 	if (state.todos.length === 0) {
@@ -138,7 +149,19 @@ function parseId(value: string | undefined): number | undefined {
 	return Number.isSafeInteger(id) && id > 0 ? id : undefined;
 }
 
-export function registerTodos(pi: ExtensionAPI, state: DevState): void {
+export default function todos(pi: ExtensionAPI): void {
+	pi.on("session_start", async (_event, ctx) => {
+		restoreTodos(ctx);
+		// Sessions saved before auto-cleanup may still end with an all-done list.
+		if (clearCompletedTodos(state)) saveTodos(pi, state.todos, state.nextTodoId);
+		renderTodoWidget(ctx);
+	});
+
+	pi.on("session_tree", async (_event, ctx) => {
+		restoreTodos(ctx);
+		renderTodoWidget(ctx);
+	});
+
 	pi.registerTool({
 		name: "todo",
 		label: "Todo",
@@ -155,13 +178,13 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 		executionMode: "sequential",
 		async execute(toolCallId, params, _signal, _onUpdate, ctx) {
 			const change = () => {
-				const cleared = afterChange(ctx, state);
-				saveTodos(pi, state, toolCallId);
+				const cleared = afterChange(ctx);
+				saveTodos(pi, state.todos, state.nextTodoId, toolCallId);
 				return cleared;
 			};
 
 			if (params.action === "list") {
-				return { content: [{ type: "text", text: describe(state) }], details: details("list", state) };
+				return { content: [{ type: "text", text: describe() }], details: details("list") };
 			}
 
 			if (params.action === "add") {
@@ -173,7 +196,7 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 				if (additions.length === 0) {
 					return {
 						content: [{ type: "text", text: "Error: add needs text or items." }],
-						details: details("add", state, "text or items required"),
+						details: details("add", "text or items required"),
 						isError: true,
 					};
 				}
@@ -191,8 +214,8 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 				}
 				change();
 				return {
-					content: [{ type: "text", text: `Added ${added} todo(s).\n${describe(state)}` }],
-					details: details("add", state),
+					content: [{ type: "text", text: `Added ${added} todo(s).\n${describe()}` }],
+					details: details("add"),
 				};
 			}
 
@@ -200,14 +223,14 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 				state.todos = [];
 				state.nextTodoId = 1;
 				change();
-				return { content: [{ type: "text", text: "Cleared todos." }], details: details("clear", state) };
+				return { content: [{ type: "text", text: "Cleared todos." }], details: details("clear") };
 			}
 
 			const id = params.id;
 			if (id === undefined) {
 				return {
 					content: [{ type: "text", text: `Error: ${params.action} needs an id.` }],
-					details: details(params.action, state, "id required"),
+					details: details(params.action, "id required"),
 					isError: true,
 				};
 			}
@@ -215,7 +238,7 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 			if (!todo) {
 				return {
 					content: [{ type: "text", text: `Todo #${id} not found.` }],
-					details: details(params.action, state, `#${id} not found`),
+					details: details(params.action, `#${id} not found`),
 					isError: true,
 				};
 			}
@@ -228,7 +251,7 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 				change();
 				return {
 					content: [{ type: "text", text: `Started #${todo.id}: ${todo.text}` }],
-					details: details("start", state),
+					details: details("start"),
 				};
 			}
 
@@ -244,7 +267,7 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 								: `Completed #${todo.id}: ${todo.text}`,
 						},
 					],
-					details: details("done", state),
+					details: details("done"),
 				};
 			}
 
@@ -260,7 +283,7 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 								: `Removed #${id}.`,
 						},
 					],
-					details: details("remove", state),
+					details: details("remove"),
 				};
 			}
 
@@ -270,11 +293,11 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 				change();
 				return {
 					content: [{ type: "text", text: `Updated #${todo.id}: ${todo.text}` }],
-					details: details("update", state),
+					details: details("update"),
 				};
 			}
 
-			return { content: [{ type: "text", text: describe(state) }], details: details(params.action, state) };
+			return { content: [{ type: "text", text: describe() }], details: details(params.action) };
 		},
 		renderCall(args, theme) {
 			let text = theme.fg("toolTitle", theme.bold("todo ")) + theme.fg("muted", args.action);
@@ -326,7 +349,7 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
 			if (!trimmed || trimmed === "list") {
-				await listPanel(ctx, state);
+				await listPanel(ctx);
 				return;
 			}
 			const [verb, ...rest] = trimmed.split(/\s+/);
@@ -338,8 +361,8 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 				}
 				const todo: TodoItem = { id: state.nextTodoId++, text: tail, status: "pending", phase: "Inbox" };
 				state.todos.push(todo);
-				afterChange(ctx, state);
-				saveTodos(pi, state);
+				afterChange(ctx);
+				saveTodos(pi, state.todos, state.nextTodoId);
 				ctx.ui.notify(`Added #${todo.id}`, "info");
 				return;
 			}
@@ -347,8 +370,8 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 				if (ctx.hasUI && !(await ctx.ui.confirm("Clear tasks?", `Remove all ${state.todos.length} tasks?`))) return;
 				state.todos = [];
 				state.nextTodoId = 1;
-				afterChange(ctx, state);
-				saveTodos(pi, state);
+				afterChange(ctx);
+				saveTodos(pi, state.todos, state.nextTodoId);
 				return;
 			}
 			const id = parseId(rest[0]);
@@ -369,8 +392,8 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 			} else {
 				state.todos = state.todos.filter((item) => item.id !== id);
 			}
-			const cleared = afterChange(ctx, state);
-			saveTodos(pi, state);
+			const cleared = afterChange(ctx);
+			saveTodos(pi, state.todos, state.nextTodoId);
 			const label = verb === "remove" ? "Removed" : verb === "done" ? "Completed" : "Started";
 			ctx.ui.notify(`${label} #${id}${cleared ? " · all tasks complete, cleared" : ""}`, "info");
 		},
@@ -445,3 +468,10 @@ export function registerTodos(pi: ExtensionAPI, state: DevState): void {
 		};
 	});
 }
+
+function restoreTodos(ctx: ExtensionContext): void {
+	const session = readSessionState(ctx);
+	state.todos = session.todos;
+	state.nextTodoId = session.nextTodoId;
+}
+

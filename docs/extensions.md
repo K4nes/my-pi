@@ -1,0 +1,174 @@
+# Extensions
+
+my-pi is a set of Pi 1.7.0 extensions, one folder per feature. Each folder is a
+Pi extension on its own: delete its folder from `~/.pi/agent/extensions/` and
+only that feature goes away.
+
+The code is local TypeScript. It uses Pi modules and Node built-ins only. It
+installs no npm packages.
+
+## Install
+
+Run the installer in the my-pi repository root:
+
+```bash
+./install.sh
+```
+
+It copies every folder and the theme, removes the old single `pi-dev` folder,
+and sets the theme for you.
+
+To install one feature by hand, copy its folder to
+`~/.pi/agent/extensions/<name>/` and keep `shared/` next to it, because the
+folders import it.
+
+## Folders
+
+| Folder | Commands | Tools | Hooks and UI |
+| --- | --- | --- | --- |
+| `footer/` | — | — | Replaces the footer and the window title. |
+| `tool-rows/` | — | — | One line per tool call; patches the message renderers. |
+| `todos/` | `/todos` | `todo` | List above the editor; todo watchdog. |
+| `subagent/` | `/subagents` | `subagent` | Runs a second Pi process. Also holds the shared menu panel. |
+| `servers/` | `/servers` | — | Tracks dev servers on `tool_call` and `agent_settled`. |
+| `permissions/` | `/permissions` | — | Guards `tool_call`. |
+| `web/` | — | `web_search`, `web_fetch` | — |
+| `ask-user/` | — | `ask_user` | — |
+| `open/` | `/open` | — | Shortcut `ctrl+alt+o`. |
+| `image-paste/` | — | — | Replaces the editor to accept `ctrl+v` images. |
+| `workbench/` | `/checkpoint`, `/checkpoints`, `/rewind`, `/undo`, `/diff`, `/recap`, `/doctor`, `/pi-dev` | — | Git checkpoints and session helpers. |
+| `startup-panel.ts` | — | — | One file, not a folder. |
+
+`shared/` is not an extension. It holds `session-state.ts` (types and branch
+readers), `ui.ts` (panels and text helpers), `menu.ts` (the menu panel used by
+`subagent/` and `servers/`), and `shell-utils.ts`. Do not add `index.ts` or a
+`package.json` to `shared/` — Pi would then load it as an extension.
+
+## How the folders share state
+
+They do not share memory. Each folder restores its own part of the session from
+the branch in `session_start`, and each write appends a session entry:
+
+| Fact | Written by | Entry | Read by |
+| --- | --- | --- | --- |
+| Tasks | `todos/` | `pi-todos` | `todos/`, `footer/`, `workbench/` |
+| Permission mode | `permissions/` | `pi-permissions` | `permissions/`, `footer/`, `workbench/` |
+| Checkpoints | `workbench/` | `pi-checkpoint` | `workbench/` |
+
+Old sessions still work: `shared/session-state.ts` also reads the `pi-dev-*`
+entry names written by the single-folder layout.
+
+The footer caches its task and permission badges by leaf id, so it re-reads only
+when the branch moved.
+
+## What it adds
+
+| Part | What it does |
+| --- | --- |
+| Footer | Two lines under the editor: speed, tasks, permission mode, branch, folder, model, cost, context use. |
+| Tool rows | One line per tool call. Click to open the output. Click again to close it. |
+| Skill rows | Shows skill use in violet. |
+| Tasks | A `todo` tool, a live list, and `/todos`. |
+| Subagents | Runs a second Pi process for one task. |
+| Small tools | `web_search`, `web_fetch`, and `ask_user`. |
+| Permissions | Optional guard for risky commands and protected paths. |
+| Git | Checkpoints, rewind, undo, and diff. |
+| Open | `/open` opens a link or a file. |
+| Images | `ctrl+v` pastes a clipboard image. |
+| Servers | `/servers` shows and stops local dev servers. |
+
+## Commands
+
+| Command | Folder | What it does |
+| --- | --- | --- |
+| `/pi-dev` | `workbench/` | Shows every command and shortcut. |
+| `/todos [list\|add\|start\|done\|remove\|clear]` | `todos/` | Shows or changes the task list. |
+| `/subagents` | `subagent/` | Chooses the model and the effort for each subagent. |
+| `/permissions [full\|ask\|auto\|strict\|reset]` | `permissions/` | Changes the command guard. |
+| `/checkpoint [label]` | `workbench/` | Saves a snapshot of tracked files. |
+| `/checkpoints` | `workbench/` | Lists the snapshots. |
+| `/rewind [n]` | `workbench/` | Saves your current work, then applies a snapshot. |
+| `/undo` | `workbench/` | Applies the newest snapshot. |
+| `/diff` | `workbench/` | Shows git status and a diff summary. |
+| `/recap` | `workbench/` | Shows a short summary of this session. |
+| `/doctor` | `workbench/` | Checks the install, the folders, and the tools. |
+| `/open [url\|path]` | `open/` | Opens a link or a file. Shortcut: `ctrl+alt+o`. |
+| `/servers [all]` | `servers/` | Shows or stops local dev servers. |
+
+## Tool rows
+
+![Two tool rows and the status footer](tool-rows.png)
+
+Each tool call takes one line:
+
+```text
+  ▸   thinking   1.8k chars
+  ▸ ✓ bash       $ npm test · 12ms
+  ▸ ✗ read       src/missing.ts · 2ms
+  ▸ ✓ edit       src/app.ts · 8ms
+```
+
+- A click opens the full output under that line.
+- A second click closes it.
+- Text that answers a question stays readable when the same message calls a
+  tool. Only a thinking-only step collapses into a row.
+- A long command is cut with `…`. The row never wraps.
+- A failed tool keeps a red `✗`.
+
+Skill use has its own row, so it does not look like a file read:
+
+```text
+  ◆ skill planning · 1.4k chars · ctrl+o expand
+  ▸ ◆ skill      testing · 4ms
+```
+
+The first row comes from a `/skill-name` command. The second row means the agent
+read a `SKILL.md` file. The row shows the skill name, not the file path.
+
+`tool-rows/` replaces the render methods of two Pi components. It is the first
+folder to remove if a Pi upgrade changes how a message renders.
+
+## Tasks
+
+The `todo` tool keeps a task list. Each task has an id, a phase, and a status.
+
+- The list shows above the editor while tasks are open.
+- `/todos` shows the full list and lets you change it.
+- The list clears itself when every task is done.
+
+## Subagents
+
+A subagent is a second Pi process with its own context. Use it for work that
+would fill your chat with a lot of text.
+
+| Agent | Tools | Use it for |
+| --- | --- | --- |
+| `scout` | read only | Finds the files and symbols that matter. |
+| `planner` | read only | Turns a task into a numbered plan. |
+| `worker` | all tools | Changes files and runs checks. |
+| `reviewer` | read only | Reads a diff and reports defects. |
+
+- `scout`, `planner`, and `reviewer` cannot change files.
+- Two or more `worker` tasks run one after the other, so they do not fight
+  over files.
+- You can send one task, or up to four tasks at the same time.
+- A subagent cannot see this chat. Give it all the paths and details it needs.
+- A planner returns the plan in its reply. Give that text to a `worker` to
+  carry it out, or ask the agent to save it as a file such as `plan.md`.
+
+By default, a subagent uses the model and the effort of the parent. Run
+`/subagents` to change the model, the effort, or an extra prompt for one agent.
+These settings are stored in `~/.pi/agent/pi-dev-subagents.json`.
+
+## Turn a folder off
+
+Remove the folder from `~/.pi/agent/extensions/`, then run `/reload` or start Pi
+again. Nothing else breaks:
+
+- Removing `footer/` restores Pi's own footer.
+- Removing `tool-rows/` restores Pi's own tool boxes.
+- Removing `image-paste/` restores Pi's own editor.
+- Removing `todos/` leaves the footer without task badges.
+- Removing `workbench/` removes the git commands and `/doctor`.
+
+Keep `shared/` while any other folder remains.

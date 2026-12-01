@@ -3,7 +3,7 @@ import { readFileSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, sep } from "node:path";
 import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { MenuPanel, type MenuAction, type MenuItem } from "./subagent.ts";
+import { MenuPanel, type MenuAction, type MenuItem } from "../shared/menu.ts";
 
 interface Listener {
 	pid: number;
@@ -341,7 +341,7 @@ async function manageServers(ctx: ExtensionContext, all: boolean): Promise<void>
 	}
 }
 
-export function registerServers(pi: ExtensionAPI): void {
+export default function servers(pi: ExtensionAPI): void {
 	let serverTouched = false;
 
 	pi.on("before_agent_start", async (event) => {

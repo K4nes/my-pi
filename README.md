@@ -5,7 +5,9 @@ rows, and a dark theme.
 
 It also adds a task list, subagents, and a few small helpers.
 
-The code is local TypeScript and JSON. It installs no npm packages.
+The code is local TypeScript and JSON. It installs no npm packages. One folder
+per feature, so you can name the feature you mean and turn off only that one.
+See [docs/extensions.md](docs/extensions.md).
 
 ## What it looks like
 
@@ -19,16 +21,22 @@ A run shows one line per tool call, then the answer:
 
 ## What you get
 
-| Part | What it does |
-| --- | --- |
-| Startup panel | Shows loaded resources as short rows with counts. `ctrl+o` shows every name. |
-| Status footer | Two lines under the editor: speed, tasks, branch, folder, model, cost, context use. |
-| Tool rows | One line per tool call. Click a line to open the full output. |
-| Skill rows | Shows skill use in violet, so it does not look like a file read. |
-| Tasks | A `todo` tool and a `/todos` panel. The list clears itself when all items are done. |
-| Subagents | Runs a second Pi process for one task. |
-| Small tools | Adds `web_search`, `web_fetch`, and `ask_user`. |
-| Theme | A dark theme with teal, violet, and amber colors. |
+| Part | Folder | What it does |
+| --- | --- | --- |
+| Startup panel | `startup-panel.ts` | Shows loaded resources as short rows with counts. `ctrl+o` shows every name. |
+| Status footer | `footer/` | Two lines under the editor: speed, tasks, branch, folder, model, cost, context use. |
+| Tool rows | `tool-rows/` | One line per tool call. Click a line to open the full output. |
+| Tasks | `todos/` | A `todo` tool, a live list, and `/todos`. The list clears itself when all items are done. |
+| Subagents | `subagent/` | Runs a second Pi process for one task. |
+| Servers | `servers/` | `/servers` shows and stops local dev servers. |
+| Permissions | `permissions/` | `/permissions full\|ask\|auto\|strict`. |
+| Web | `web/` | `web_search` and `web_fetch`. |
+| Ask | `ask-user/` | The `ask_user` tool. |
+| Open | `open/` | `/open` and `ctrl+alt+o` open a URL or file outside Pi. |
+| Images | `image-paste/` | `ctrl+v` pastes a clipboard image. |
+| Workbench | `workbench/` | `/checkpoint`, `/rewind`, `/diff`, `/recap`, `/doctor`, `/pi-dev`. |
+| Shared code | `shared/` | Not an extension. Types and helpers imported by the folders above. |
+| Theme | `themes/pi-dev.json` | A dark theme with teal, violet, and amber colors. |
 
 ## Install
 

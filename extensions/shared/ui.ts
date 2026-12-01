@@ -71,3 +71,13 @@ export async function showPanel(ctx: ExtensionContext, title: string, body: stri
 		};
 	});
 }
+
+export function formatDuration(ms: number): string {
+	if (ms < 1_000) return "<1s";
+	const seconds = Math.floor(ms / 1_000);
+	if (seconds < 60) return `${seconds}s`;
+	const minutes = Math.floor(seconds / 60);
+	if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+	const hours = Math.floor(minutes / 60);
+	return `${hours}h ${minutes % 60}m`;
+}

@@ -198,7 +198,7 @@ async function openAndNotify(target: OpenTarget, ctx: ExtensionContext): Promise
 	}
 }
 
-export function registerOpen(pi: ExtensionAPI): void {
+export default function open(pi: ExtensionAPI): void {
 	pi.registerShortcut("ctrl+alt+o", {
 		description: "Open the latest URL or file in the system browser/default app",
 		handler: async (ctx) => {

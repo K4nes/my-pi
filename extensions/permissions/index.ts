@@ -2,9 +2,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { promises as fs } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
-import { classifyBashCommand } from "./shell-utils.ts";
-import { type DevState, type PermissionMode, refreshFooter, savePermissions } from "./state.ts";
-import { showPanel } from "./ui.ts";
+import { classifyBashCommand } from "../shared/shell-utils.ts";
+import { readSessionState, savePermissions, type PermissionMode } from "../shared/session-state.ts";
+import { showPanel } from "../shared/ui.ts";
+
+let permissionMode: PermissionMode = "full";
 
 const SENSITIVE_PATHS = [
 	/(^|\/)\.env(\.|$)/i,
@@ -89,12 +91,11 @@ const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
 
 async function permissionsPanel(
 	ctx: ExtensionContext,
-	state: DevState,
 	allowForSession: Set<string>,
 ): Promise<void> {
 	const { theme } = ctx.ui;
 	const lines = [
-		`${theme.fg("accent", state.permissionMode)} ${theme.fg("muted", "·")} ${MODE_DESCRIPTIONS[state.permissionMode]}`,
+		`${theme.fg("accent", permissionMode)} ${theme.fg("muted", "·")} ${MODE_DESCRIPTIONS[permissionMode]}`,
 		"",
 		theme.fg("accent", "Modes"),
 		`  ${theme.fg("text", "full")}    ${theme.fg("dim", MODE_DESCRIPTIONS.full)}`,
@@ -113,8 +114,16 @@ async function permissionsPanel(
 	await showPanel(ctx, "Permissions", lines);
 }
 
-export function registerPermissions(pi: ExtensionAPI, state: DevState): void {
+export default function permissions(pi: ExtensionAPI): void {
 	const allowForSession = new Set<string>();
+
+	pi.on("session_start", async (_event, ctx) => {
+		permissionMode = readSessionState(ctx).permissionMode;
+	});
+
+	pi.on("session_tree", async (_event, ctx) => {
+		permissionMode = readSessionState(ctx).permissionMode;
+	});
 
 	pi.registerCommand("permissions", {
 		description: "Show or set the tool permission mode (full, ask, auto, strict)",
@@ -126,7 +135,7 @@ export function registerPermissions(pi: ExtensionAPI, state: DevState): void {
 		handler: async (args, ctx) => {
 			const action = args.trim().toLowerCase();
 			if (!action || action === "status") {
-				await permissionsPanel(ctx, state, allowForSession);
+				await permissionsPanel(ctx, allowForSession);
 				return;
 			}
 			if (action === "reset") {
@@ -138,15 +147,14 @@ export function registerPermissions(pi: ExtensionAPI, state: DevState): void {
 				ctx.ui.notify("Usage: /permissions [full|ask|auto|strict|reset|status]", "warning");
 				return;
 			}
-			state.permissionMode = action;
-			savePermissions(pi, state);
-			refreshFooter(state);
+			permissionMode = action;
+			savePermissions(pi, permissionMode);
 			ctx.ui.notify(`Permission mode: ${action}. ${MODE_DESCRIPTIONS[action]}.`, "info");
 		},
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
-		if (state.permissionMode === "full") return;
+		if (permissionMode === "full") return;
 
 		if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
 			const rawPath = event.input.path;
@@ -158,10 +166,10 @@ export function registerPermissions(pi: ExtensionAPI, state: DevState): void {
 			if (!sensitive && !outside) return;
 
 			if (sensitive) {
-				if (state.permissionMode === "strict" || state.permissionMode === "auto") {
+				if (permissionMode === "strict" || permissionMode === "auto") {
 					return {
 						block: true,
-						reason: `Protected path "${rel}" cannot be written in ${state.permissionMode} mode. Use /permissions ask to confirm manually.`,
+						reason: `Protected path "${rel}" cannot be written in ${permissionMode} mode. Use /permissions ask to confirm manually.`,
 					};
 				}
 				const allowed = await confirmWrite(ctx, rel, "This looks like a secret or version-control file.");
@@ -169,10 +177,10 @@ export function registerPermissions(pi: ExtensionAPI, state: DevState): void {
 				return;
 			}
 
-			if (state.permissionMode === "strict") {
+			if (permissionMode === "strict") {
 				return { block: true, reason: `Path "${rel}" is outside the workspace; strict mode blocks it.` };
 			}
-			if (state.permissionMode === "ask") {
+			if (permissionMode === "ask") {
 				const allowed = await confirmWrite(ctx, rel, "The path is outside the current workspace.");
 				if (!allowed) return { block: true, reason: `User denied write outside the workspace: "${rel}".` };
 			}
@@ -189,8 +197,8 @@ export function registerPermissions(pi: ExtensionAPI, state: DevState): void {
 			};
 		}
 		if (risk !== "dangerous") return;
-		if (state.permissionMode === "auto") return;
-		if (state.permissionMode === "strict") {
+		if (permissionMode === "auto") return;
+		if (permissionMode === "strict") {
 			return {
 				block: true,
 				reason: `Strict mode blocks dangerous bash. Use /permissions ask or auto to allow it: ${command.slice(0, 300)}`,

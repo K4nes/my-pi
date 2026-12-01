@@ -126,7 +126,7 @@ async function search(query: string, maxResults: number, signal: AbortSignal | u
 	return [];
 }
 
-export function registerWeb(pi: ExtensionAPI): void {
+export default function web(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "web_fetch",
 		label: "Web fetch",

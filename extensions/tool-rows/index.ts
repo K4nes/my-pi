@@ -667,7 +667,7 @@ const resolver: ToolRendererResolver = (toolName, next) => {
 	};
 };
 
-export function registerToolRuns(pi: ExtensionAPI): void {
+export default function toolRows(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		currentTheme = ctx.ui.theme;
 		// Final answers and collapsed reasoning rows show no "Thinking..." label.

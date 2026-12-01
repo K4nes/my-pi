@@ -4,12 +4,17 @@ import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
 	type Checkpoint,
-	type DevState,
-	formatDuration,
-	refreshFooter,
+	readSessionState,
 	saveCheckpoint,
-} from "./state.ts";
-import { showPanel } from "./ui.ts";
+} from "../shared/session-state.ts";
+import { formatDuration, showPanel } from "../shared/ui.ts";
+
+let checkpoints: Checkpoint[] = [];
+let agentStartedAt: number | undefined;
+
+function restoreCheckpoints(ctx: ExtensionContext): void {
+	checkpoints = readSessionState(ctx).checkpoints;
+}
 
 async function git(pi: ExtensionAPI, ctx: ExtensionContext, args: string[], timeout = 15_000) {
 	return pi.exec("git", args, { cwd: ctx.cwd, timeout });
@@ -31,20 +36,20 @@ function terminalNotify(title: string, body: string): void {
 	}
 }
 
-async function syncCheckpoints(pi: ExtensionAPI, ctx: ExtensionContext, state: DevState): Promise<void> {
+async function syncCheckpoints(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 	const result = await git(pi, ctx, [
 		"for-each-ref",
 		"--format=%(refname) %(objectname) %(creatordate:unix)",
 		"refs/pi-dev/checkpoints",
 	]);
 	if (result.code !== 0) return;
-	const known = new Set(state.checkpoints.map((checkpoint) => checkpoint.ref));
+	const known = new Set(checkpoints.map((checkpoint) => checkpoint.ref));
 	for (const line of result.stdout.split("\n")) {
 		const [ref, sha, created] = line.trim().split(/\s+/);
 		if (!ref || !sha || !created || known.has(ref)) continue;
 		const createdAt = Number(created) * 1_000;
 		if (!Number.isFinite(createdAt)) continue;
-		state.checkpoints.push({
+		checkpoints.push({
 			id: ref.split("/").pop() ?? ref,
 			label: "checkpoint",
 			sha,
@@ -52,13 +57,12 @@ async function syncCheckpoints(pi: ExtensionAPI, ctx: ExtensionContext, state: D
 			createdAt,
 		});
 	}
-	state.checkpoints.sort((a, b) => a.createdAt - b.createdAt);
+	checkpoints.sort((a, b) => a.createdAt - b.createdAt);
 }
 
 async function createCheckpoint(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
-	state: DevState,
 	label: string,
 ): Promise<void> {
 	await ctx.waitForIdle();
@@ -86,20 +90,19 @@ async function createCheckpoint(
 		return;
 	}
 	const checkpoint: Checkpoint = { id, label: label || "checkpoint", sha, ref, createdAt };
-	state.checkpoints.push(checkpoint);
+	checkpoints.push(checkpoint);
 	saveCheckpoint(pi, checkpoint);
-	refreshFooter(state);
 	ctx.ui.notify(`Checkpoint ${id} created (${sha.slice(0, 8)}).`, "info");
 }
 
-async function checkpointPanel(pi: ExtensionAPI, ctx: ExtensionContext, state: DevState): Promise<void> {
-	await syncCheckpoints(pi, ctx, state);
+async function checkpointPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+	await syncCheckpoints(pi, ctx);
 	const { theme } = ctx.ui;
 	const lines: string[] = [];
-	if (state.checkpoints.length === 0) {
+	if (checkpoints.length === 0) {
 		lines.push(theme.fg("dim", "No checkpoints. Run /checkpoint [label] before a risky change."));
 	} else {
-		for (const [index, checkpoint] of state.checkpoints.entries()) {
+		for (const [index, checkpoint] of checkpoints.entries()) {
 			const time = new Date(checkpoint.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 			lines.push(
 				`${theme.fg("dim", `[${index + 1}]`)} ${theme.fg("accent", checkpoint.sha.slice(0, 8))} ${theme.fg("muted", checkpoint.label)} ${theme.fg("dim", time)}`,
@@ -113,21 +116,20 @@ async function checkpointPanel(pi: ExtensionAPI, ctx: ExtensionContext, state: D
 async function rewind(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
-	state: DevState,
 	args: string,
 ): Promise<void> {
-	await syncCheckpoints(pi, ctx, state);
-	if (state.checkpoints.length === 0) {
+	await syncCheckpoints(pi, ctx);
+	if (checkpoints.length === 0) {
 		ctx.ui.notify("No checkpoints available.", "warning");
 		return;
 	}
 	const raw = args.trim();
-	const index = !raw || raw === "latest" ? state.checkpoints.length : /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
-	if (!Number.isSafeInteger(index) || index < 1 || index > state.checkpoints.length) {
-		ctx.ui.notify(`Usage: /rewind [1-${state.checkpoints.length}]`, "warning");
+	const index = !raw || raw === "latest" ? checkpoints.length : /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+	if (!Number.isSafeInteger(index) || index < 1 || index > checkpoints.length) {
+		ctx.ui.notify(`Usage: /rewind [1-${checkpoints.length}]`, "warning");
 		return;
 	}
-	const checkpoint = state.checkpoints[index - 1];
+	const checkpoint = checkpoints[index - 1];
 	if (!ctx.hasUI) {
 		ctx.ui.notify("Rewind needs interactive confirmation.", "warning");
 		return;
@@ -208,7 +210,8 @@ async function diffPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void>
 	await showPanel(ctx, "Diff", lines);
 }
 
-async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext, state: DevState): Promise<void> {
+async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+	const session = readSessionState(ctx);
 	const branch = ctx.sessionManager.getBranch();
 	const toolCounts = new Map<string, number>();
 	const files = new Set<string>();
@@ -246,7 +249,7 @@ async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext, state: DevSta
 
 	const first = branch[0];
 	const startedAt = first && typeof first.timestamp === "number" ? first.timestamp : Date.now();
-	const todoDone = state.todos.filter((todo) => todo.status === "done").length;
+	const todoDone = session.todos.filter((todo) => todo.status === "done").length;
 	const [status, diff] = await Promise.all([
 		git(pi, ctx, ["status", "--short"], 5_000),
 		git(pi, ctx, ["diff", "--stat", "--no-color", "HEAD"], 15_000),
@@ -259,7 +262,7 @@ async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext, state: DevSta
 		`  ${theme.fg("muted", "turns")}   ${userTurns} user · ${assistantTurns} assistant`,
 		`  ${theme.fg("muted", "time")}    ${formatDuration(Date.now() - startedAt)}`,
 		`  ${theme.fg("muted", "usage")}   ↑${input} ↓${output} · $${cost.toFixed(4)}`,
-		`  ${theme.fg("muted", "tasks")}   ${todoDone}/${state.todos.length} done`,
+		`  ${theme.fg("muted", "tasks")}   ${todoDone}/${session.todos.length} done`,
 		"",
 		theme.fg("accent", "Tools"),
 	];
@@ -287,12 +290,14 @@ async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext, state: DevSta
 	await showPanel(ctx, "Recap", lines);
 }
 
-async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext, state: DevState): Promise<void> {
+async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+	const session = readSessionState(ctx);
 	const { theme } = ctx.ui;
 	const settings = pi.getSettings();
 	const tools = pi.getAllTools().map((tool) => tool.name);
 	const commands = pi.getCommands();
 	const agentDir = getAgentDir();
+	const extensionDirs = ["footer", "todos", "tool-rows", "subagent", "servers", "permissions", "ask-user", "web", "open", "image-paste", "workbench"];
 	const providers = ctx.modelRegistry.getAvailable().length;
 	const gitVersion = await pi.exec("git", ["--version"], { timeout: 5_000 });
 	const required = ["todo", "subagent", "web_fetch", "web_search", "ask_user"];
@@ -302,19 +307,20 @@ async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext, state: DevSt
 		theme.fg("accent", `pi dev · pi ${VERSION}`),
 		"",
 		`${mark(existsSync(join(agentDir, "themes", "pi-dev.json")) && settings.theme === "pi-dev")} theme ${theme.fg("muted", String(settings.theme ?? "unset"))}`,
-		`${mark(existsSync(join(agentDir, "extensions", "pi-dev", "index.ts")))} extension ${theme.fg("muted", "extensions/pi-dev")}`,
+		`${mark(extensionDirs.every((dir) => existsSync(join(agentDir, "extensions", dir, "index.ts"))))} extensions ${theme.fg("muted", "extensions/")}`,
 		`${mark(missing.length === 0)} tools ${theme.fg("muted", missing.length ? `missing ${missing.join(", ")}` : "todo, subagent, web, ask_user")}`,
 		`${mark(commands.filter((command) => command.source === "prompt").length > 0)} prompts ${theme.fg("muted", `${commands.filter((command) => command.source === "prompt").length} loaded`)}`,
 		`${mark(commands.filter((command) => command.source === "skill").length > 0)} skills ${theme.fg("muted", `${commands.filter((command) => command.source === "skill").length} loaded`)}`,
 		`${mark(providers > 0)} providers ${theme.fg("muted", providers > 0 ? `${providers} available` : "none — run /login")}`,
 		`${mark(gitVersion.code === 0)} git ${theme.fg("muted", gitVersion.stdout.trim() || "missing")}`,
 		"",
-		`${theme.fg("muted", "mode")} ${state.permissionMode} · ${theme.fg("muted", "tasks")} ${state.todos.length}`,
+		`${theme.fg("muted", "mode")} ${session.permissionMode} · ${theme.fg("muted", "tasks")} ${session.todos.length}`,
 	];
 	await showPanel(ctx, "Doctor", lines);
 }
 
-function helpPanel(ctx: ExtensionContext, state: DevState): Promise<void> {
+function helpPanel(ctx: ExtensionContext): Promise<void> {
+	const session = readSessionState(ctx);
 	const { theme } = ctx.ui;
 	const lines = [
 		theme.fg("dim", "Lightweight agent workbench built from local extensions. No npm packages."),
@@ -340,39 +346,47 @@ function helpPanel(ctx: ExtensionContext, state: DevState): Promise<void> {
 		theme.fg("accent", "Resources"),
 		`  ${theme.fg("muted", "theme")} pi-dev`,
 		"",
-		theme.fg("dim", `${state.todos.length} tasks · permission ${state.permissionMode}`),
+		theme.fg("dim", `${session.todos.length} tasks · permission ${session.permissionMode}`),
 	];
 	return showPanel(ctx, "Pi Dev", lines);
 }
 
-export function registerWorkbench(pi: ExtensionAPI, state: DevState): void {
+export default function workbench(pi: ExtensionAPI): void {
+	pi.on("session_start", async (_event, ctx) => {
+		restoreCheckpoints(ctx);
+	});
+
+	pi.on("session_tree", async (_event, ctx) => {
+		restoreCheckpoints(ctx);
+	});
+
 	pi.registerCommand("pi-dev", {
 		description: "Show Pi Dev features and shortcuts",
-		handler: async (_args, ctx) => helpPanel(ctx, state),
+		handler: async (_args, ctx) => helpPanel(ctx),
 	});
 
 	pi.registerCommand("checkpoint", {
 		description: "Snapshot tracked git changes before a risky edit",
-		handler: async (args, ctx) => createCheckpoint(pi, ctx, state, args.trim()),
+		handler: async (args, ctx) => createCheckpoint(pi, ctx, args.trim()),
 	});
 
 	pi.registerCommand("checkpoints", {
 		description: "List git checkpoints",
-		handler: async (_args, ctx) => checkpointPanel(pi, ctx, state),
+		handler: async (_args, ctx) => checkpointPanel(pi, ctx),
 	});
 
 	pi.registerCommand("rewind", {
 		description: "Apply a checkpoint onto the working tree",
 		getArgumentCompletions: (prefix) => {
-			const values = state.checkpoints.map((_, index) => String(index + 1)).filter((value) => value.startsWith(prefix));
+			const values = checkpoints.map((_, index) => String(index + 1)).filter((value) => value.startsWith(prefix));
 			return values.length > 0 ? values.map((value) => ({ value, label: value })) : null;
 		},
-		handler: async (args, ctx) => rewind(pi, ctx, state, args),
+		handler: async (args, ctx) => rewind(pi, ctx, args),
 	});
 
 	pi.registerCommand("undo", {
 		description: "Apply the latest checkpoint",
-		handler: async (_args, ctx) => rewind(pi, ctx, state, "latest"),
+		handler: async (_args, ctx) => rewind(pi, ctx, "latest"),
 	});
 
 	pi.registerCommand("diff", {
@@ -382,25 +396,25 @@ export function registerWorkbench(pi: ExtensionAPI, state: DevState): void {
 
 	pi.registerCommand("recap", {
 		description: "Summarize this session locally: turns, tools, files, git",
-		handler: async (_args, ctx) => recapPanel(pi, ctx, state),
+		handler: async (_args, ctx) => recapPanel(pi, ctx),
 	});
 
 	pi.registerCommand("doctor", {
 		description: "Check Pi Dev resources, tools, and providers",
-		handler: async (_args, ctx) => doctorPanel(pi, ctx, state),
+		handler: async (_args, ctx) => doctorPanel(pi, ctx),
 	});
 
 	pi.on("agent_start", async () => {
-		state.agentStartedAt = Date.now();
+		agentStartedAt = Date.now();
 	});
 
 	pi.on("session_shutdown", async () => {
-		state.agentStartedAt = undefined;
+		agentStartedAt = undefined;
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
-		const started = state.agentStartedAt;
-		state.agentStartedAt = undefined;
+		const started = agentStartedAt;
+		agentStartedAt = undefined;
 		if (!started || event.aborted || ctx.mode !== "tui") return;
 		if (process.env.PI_DEV_NOTIFY === "0") return;
 		const elapsed = Date.now() - started;

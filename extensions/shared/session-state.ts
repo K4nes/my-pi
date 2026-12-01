@@ -20,24 +20,15 @@ export interface Checkpoint {
 	createdAt: number;
 }
 
-export interface DevState {
+export interface SessionState {
 	todos: TodoItem[];
 	nextTodoId: number;
 	permissionMode: PermissionMode;
 	checkpoints: Checkpoint[];
-	agentStartedAt: number | undefined;
-	refresh: (() => void) | undefined;
 }
 
-export function createState(): DevState {
-	return {
-		todos: [],
-		nextTodoId: 1,
-		permissionMode: "full",
-		checkpoints: [],
-		agentStartedAt: undefined,
-		refresh: undefined,
-	};
+export function emptySessionState(): SessionState {
+	return { todos: [], nextTodoId: 1, permissionMode: "full", checkpoints: [] };
 }
 
 const TodoItemSchema = Type.Object({
@@ -65,12 +56,25 @@ const CheckpointSchema = Type.Object({
 	createdAt: Type.Number(),
 });
 
+// Sessions written before the split used the pi-dev- prefix; keep reading them.
+function isTodoEntry(type: string): boolean {
+	return type === "pi-todos" || type === "pi-dev-todos";
+}
+
+function isPermissionsEntry(type: string): boolean {
+	return type === "pi-permissions" || type === "pi-dev-permissions";
+}
+
+function isCheckpointEntry(type: string): boolean {
+	return type === "pi-checkpoint" || type === "pi-dev-checkpoint";
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Replay a todo mutation made through codemode, whose nested result details are not persisted. */
-function applyNestedTodoCall(state: DevState, rawArgs: unknown): void {
+function applyNestedTodoCall(state: SessionState, rawArgs: unknown): void {
 	let parsed = rawArgs;
 	if (typeof rawArgs === "string") {
 		try {
@@ -138,23 +142,20 @@ function applyNestedTodoCall(state: DevState, rawArgs: unknown): void {
 }
 
 /**
- * Rebuild extension state from the active branch. Tool results carry todo state
+ * Rebuild session state from the active branch. Tool results carry todo state
  * (so /tree branches stay correct); lightweight custom entries carry
  * permission and checkpoint metadata.
  *
  * Codemode nested calls do not persist their toolResult details, so replay their
  * args. Custom entries carrying the nested toolCallId win over that replay.
  */
-export function restoreState(ctx: ExtensionContext, state: DevState): void {
-	state.todos = [];
-	state.nextTodoId = 1;
-	state.permissionMode = "full";
-	state.checkpoints = [];
-
+export function readSessionState(ctx: ExtensionContext): SessionState {
+	const state = emptySessionState();
 	const branch = ctx.sessionManager.getBranch();
 	const appliedNestedTodoCalls = new Set<string>();
+
 	for (const entry of branch) {
-		if (entry.type !== "custom" || entry.customType !== "pi-dev-todos") continue;
+		if (entry.type !== "custom" || !isTodoEntry(entry.customType)) continue;
 		const data = entry.data;
 		if (Value.Check(TodoDetailsSchema, data) && typeof data.toolCallId === "string") {
 			appliedNestedTodoCalls.add(data.toolCallId);
@@ -164,11 +165,11 @@ export function restoreState(ctx: ExtensionContext, state: DevState): void {
 	for (const entry of branch) {
 		if (entry.type === "custom") {
 			const data = entry.data;
-			if (entry.customType === "pi-dev-permissions" && Value.Check(PermissionsEntrySchema, data)) {
+			if (isPermissionsEntry(entry.customType) && Value.Check(PermissionsEntrySchema, data)) {
 				state.permissionMode = data.mode;
-			} else if (entry.customType === "pi-dev-checkpoint" && Value.Check(CheckpointSchema, data)) {
+			} else if (isCheckpointEntry(entry.customType) && Value.Check(CheckpointSchema, data)) {
 				state.checkpoints.push({ ...data });
-			} else if (entry.customType === "pi-dev-todos" && Value.Check(TodoDetailsSchema, data)) {
+			} else if (isTodoEntry(entry.customType) && Value.Check(TodoDetailsSchema, data)) {
 				state.todos = data.todos.map((todo) => ({ ...todo }));
 				state.nextTodoId = Math.max(1, data.nextId, ...state.todos.map((todo) => todo.id + 1));
 			}
@@ -193,44 +194,22 @@ export function restoreState(ctx: ExtensionContext, state: DevState): void {
 	}
 
 	state.checkpoints.sort((a, b) => a.createdAt - b.createdAt);
+	return state;
 }
 
-export function savePermissions(pi: ExtensionAPI, state: DevState): void {
-	pi.appendEntry("pi-dev-permissions", { mode: state.permissionMode });
+export function savePermissions(pi: ExtensionAPI, mode: PermissionMode): void {
+	pi.appendEntry("pi-permissions", { mode });
 }
 
 /** Persist todo mutations made by commands (tool calls persist via details). */
-export function saveTodos(pi: ExtensionAPI, state: DevState, toolCallId?: string): void {
-	pi.appendEntry("pi-dev-todos", {
-		todos: state.todos,
-		nextId: state.nextTodoId,
+export function saveTodos(pi: ExtensionAPI, todos: TodoItem[], nextTodoId: number, toolCallId?: string): void {
+	pi.appendEntry("pi-todos", {
+		todos,
+		nextId: nextTodoId,
 		...(toolCallId ? { toolCallId } : {}),
 	});
 }
 
-/** Clear the list once every todo is done, so a finished run leaves no widget behind. */
-export function clearCompletedTodos(state: DevState): boolean {
-	if (state.todos.length === 0 || state.todos.some((todo) => todo.status !== "done")) return false;
-	state.todos = [];
-	state.nextTodoId = 1;
-	return true;
-}
-
 export function saveCheckpoint(pi: ExtensionAPI, checkpoint: Checkpoint): void {
-	pi.appendEntry("pi-dev-checkpoint", checkpoint);
-}
-
-/** Three independent features refresh the footer; keep the lockstep in one place. */
-export function refreshFooter(state: DevState): void {
-	state.refresh?.();
-}
-
-export function formatDuration(ms: number): string {
-	if (ms < 1_000) return "<1s";
-	const seconds = Math.floor(ms / 1_000);
-	if (seconds < 60) return `${seconds}s`;
-	const minutes = Math.floor(seconds / 60);
-	if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
-	const hours = Math.floor(minutes / 60);
-	return `${hours}h ${minutes % 60}m`;
+	pi.appendEntry("pi-checkpoint", checkpoint);
 }

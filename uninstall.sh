@@ -5,7 +5,9 @@ set -eu
 agent_dir=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
 settings=$agent_dir/settings.json
 
-rm -rf "$agent_dir/extensions/pi-dev"
+for name in ask-user footer image-paste open permissions servers subagent todos tool-rows web workbench shared; do
+	rm -rf "$agent_dir/extensions/$name"
+done
 rm -f "$agent_dir/extensions/startup-panel.ts"
 rm -f "$agent_dir/themes/pi-dev.json"
 echo "removed extensions and theme from $agent_dir"

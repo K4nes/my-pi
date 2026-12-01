@@ -15,11 +15,17 @@ fi
 
 mkdir -p "$agent_dir/extensions" "$agent_dir/themes"
 
+# Folder per feature. shared/ is not an extension: the others import it.
+extensions="ask-user footer image-paste open permissions servers subagent todos tool-rows web workbench shared"
+
 rm -rf "$agent_dir/extensions/pi-dev"
-cp -R "$root/extensions/pi-dev" "$agent_dir/extensions/pi-dev"
+for name in $extensions; do
+	rm -rf "$agent_dir/extensions/$name"
+	cp -R "$root/extensions/$name" "$agent_dir/extensions/$name"
+done
 cp "$root/extensions/startup-panel.ts" "$agent_dir/extensions/startup-panel.ts"
 cp "$root/themes/pi-dev.json" "$agent_dir/themes/pi-dev.json"
-echo "copied extensions and theme to $agent_dir"
+echo "copied $extensions and the theme to $agent_dir"
 
 if command -v node >/dev/null 2>&1; then
 	AGENT_SETTINGS=$settings node -e '

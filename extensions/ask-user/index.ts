@@ -183,7 +183,7 @@ async function ask(
 	return choice === OTHER ? await ctx.ui.input(question, "Your answer") : choice;
 }
 
-export function registerQuestions(pi: ExtensionAPI): void {
+export default function askUser(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "ask_user",
 		label: "Ask user",
