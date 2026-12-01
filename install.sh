@@ -27,6 +27,12 @@ cp "$root/extensions/startup-panel.ts" "$agent_dir/extensions/startup-panel.ts"
 cp "$root/themes/pi-dev.json" "$agent_dir/themes/pi-dev.json"
 echo "copied $extensions and the theme to $agent_dir"
 
+# The streaming patch is data plus an applier. state.json is left alone: it records
+# what the last run did, and install.sh must not claim a patch it did not apply.
+mkdir -p "$agent_dir/patches"
+cp "$root"/patches/manifest.json "$root"/patches/streaming-perf.mjs "$root"/patches/README.md "$agent_dir/patches/"
+echo "copied the optional streaming patch to $agent_dir/patches (not applied)"
+
 if command -v node >/dev/null 2>&1; then
 	AGENT_SETTINGS=$settings node -e '
 const fs = require("fs");
@@ -54,3 +60,8 @@ fi
 
 echo
 echo "Done. Start Pi again, then run /doctor."
+echo
+echo "Optional: the streaming patch is copied but not applied. It edits Pi's"
+echo "own bundle and must be reapplied after every pi update. Read"
+echo "$agent_dir/patches/README.md, then run:"
+echo "  node $agent_dir/patches/streaming-perf.mjs"

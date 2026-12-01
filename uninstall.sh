@@ -12,6 +12,15 @@ rm -f "$agent_dir/extensions/startup-panel.ts"
 rm -f "$agent_dir/themes/pi-dev.json"
 echo "removed extensions and theme from $agent_dir"
 
+# Put the release back before deleting the patch tooling, so Pi is not left
+# running patched chunks with no manifest that explains them.
+for backup in "$agent_dir"/install/releases/*/node_modules/@earendil-works/pi-coding-agent/dist/bundle/chunks/*.pre-stream-perf; do
+	[ -e "$backup" ] || continue
+	mv "$backup" "${backup%.pre-stream-perf}"
+done
+rm -rf "$agent_dir/patches"
+echo "restored the patched Pi chunks and removed $agent_dir/patches"
+
 if command -v node >/dev/null 2>&1; then
 	AGENT_SETTINGS=$settings node -e '
 const fs = require("fs");

@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, VERSION } from "@earendil-works/pi-coding-agent";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
 	type Checkpoint,
@@ -290,6 +291,63 @@ async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void
 	await showPanel(ctx, "Recap", lines);
 }
 
+interface PatchState {
+	piVersion?: string;
+	status?: string;
+	error?: string;
+	edits?: { chunk: string; sha256: string }[];
+}
+
+/**
+ * Reads what streaming-perf.mjs recorded and checks the patched chunks still hash
+ * the same. The patch is optional, so a missing applier hides the row and an
+ * unapplied patch is dim rather than a warning.
+ */
+function patchStatus(agentDir: string): { level: "ok" | "warn" | "off" | "none"; text: string } {
+	const applier = join(agentDir, "patches", "streaming-perf.mjs");
+	if (!existsSync(applier)) return { level: "none", text: "" };
+	const statePath = join(agentDir, "patches", "state.json");
+	const rerun = `run ${applier.replace(process.env.HOME ?? "", "~")}`;
+	if (!existsSync(statePath)) return { level: "off", text: "not applied · optional" };
+	let state: PatchState;
+	try {
+		state = JSON.parse(readFileSync(statePath, "utf8")) as PatchState;
+	} catch {
+		return { level: "warn", text: `state.json unreadable · ${rerun}` };
+	}
+	if (state.status !== "applied") return { level: "warn", text: `${state.status ?? "unknown"} · ${rerun}` };
+	if (state.piVersion !== VERSION) {
+		return { level: "warn", text: `stale, applied for ${state.piVersion} · ${rerun}` };
+	}
+	const chunks = join(
+		agentDir,
+		"install",
+		"releases",
+		VERSION,
+		"node_modules",
+		"@earendil-works",
+		"pi-coding-agent",
+		"dist",
+		"bundle",
+		"chunks",
+	);
+	const changed = (state.edits ?? []).filter((edit) => {
+		try {
+			const digest = createHash("sha256")
+				.update(readFileSync(join(chunks, edit.chunk), "utf8"))
+				.digest("hex")
+				.slice(0, 16);
+			return digest !== edit.sha256;
+		} catch {
+			return true;
+		}
+	});
+	if (changed.length > 0) {
+		return { level: "warn", text: `overwritten (${changed.map((edit) => edit.chunk).join(", ")}) · ${rerun}` };
+	}
+	return { level: "ok", text: `applied for ${VERSION}` };
+}
+
 async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 	const session = readSessionState(ctx);
 	const { theme } = ctx.ui;
@@ -300,6 +358,7 @@ async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<voi
 	const extensionDirs = ["footer", "todos", "tool-rows", "subagent", "servers", "permissions", "ask-user", "web", "open", "image-paste", "workbench"];
 	const providers = ctx.modelRegistry.getAvailable().length;
 	const gitVersion = await pi.exec("git", ["--version"], { timeout: 5_000 });
+	const patch = patchStatus(agentDir);
 	const required = ["todo", "subagent", "web_fetch", "web_search", "ask_user"];
 	const missing = required.filter((name) => !tools.includes(name));
 	const mark = (ok: boolean) => (ok ? theme.fg("success", "✓") : theme.fg("warning", "!"));
@@ -313,6 +372,11 @@ async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<voi
 		`${mark(commands.filter((command) => command.source === "skill").length > 0)} skills ${theme.fg("muted", `${commands.filter((command) => command.source === "skill").length} loaded`)}`,
 		`${mark(providers > 0)} providers ${theme.fg("muted", providers > 0 ? `${providers} available` : "none — run /login")}`,
 		`${mark(gitVersion.code === 0)} git ${theme.fg("muted", gitVersion.stdout.trim() || "missing")}`,
+		...(patch.level === "none"
+			? []
+			: [
+					`${patch.level === "ok" ? theme.fg("success", "✓") : patch.level === "off" ? theme.fg("dim", "–") : theme.fg("warning", "!")} patches ${theme.fg(patch.level === "off" ? "dim" : "muted", patch.text)}`,
+				]),
 		"",
 		`${theme.fg("muted", "mode")} ${session.permissionMode} · ${theme.fg("muted", "tasks")} ${session.todos.length}`,
 	];

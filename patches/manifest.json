@@ -1,0 +1,81 @@
+{
+  "$comment": "Data for streaming-perf.mjs. The applier finds each chunk by selector, then applies ops in order. Replace {{name}} with a snippet.",
+  "validatedFor": "1.7.0",
+  "snippets": {
+    "stream-interval": "(()=>{let raw=Number(process.env.PI_STREAM_TEXT_INTERVAL_MS);return Number.isFinite(raw)&&raw>=0?raw:0})()",
+    "stream-highlight": "\nvar STREAM_HL_WINDOW=(()=>{let n=Number(process.env.PI_STREAM_CODE_WINDOW);return Number.isFinite(n)&&n>0?n:120})(),\n    STREAM_HL_REFRESH_MS=(()=>{let n=Number(process.env.PI_STREAM_CODE_REFRESH_MS);return Number.isFinite(n)&&n>=0?n:1000})();\n// A growing code block would otherwise re-highlight every line on every frame. Reuse the lines already\n// highlighted, highlight only a trailing window, and refresh the whole block once a second. A finished\n// message (streaming() === false) always takes the exact path.\nfunction streamHighlightCode(owner,code,lang){\n  let theme=owner.theme,cache=owner.streamHlCode,now=performance.now(),\n      streaming=owner.options?.streaming?.()===!0;\n  if(theme?.highlightCode!==undefined&&cache&&cache.lang===lang){\n    if(cache.code===code)return cache.lines;\n    if(streaming&&code.startsWith(cache.code)){\n      let all=code.split(`\\n`),reusable=Math.min(cache.covered,all.length-1),\n          out=cache.lines.slice(0,reusable),rest=all.slice(reusable);\n      if(rest.length>STREAM_HL_WINDOW){let skipped=rest.length-STREAM_HL_WINDOW;for(let line of rest.slice(0,skipped))out.push(theme.codeBlock(line));rest=rest.slice(skipped)}\n      if(rest.length>0)out.push(...theme.highlightCode(rest.join(`\\n`),lang));\n      if(now-cache.at<STREAM_HL_REFRESH_MS)return owner.streamHlCode={lang,code,lines:out,covered:all.length-1,at:cache.at},out;\n    }\n  }\n  let lines=theme.highlightCode(code,lang);\n  return owner.streamHlCode={lang,code,lines,covered:(code.match(/\\n/g)||[]).length,at:now},lines;\n}\n",
+    "wrap-cache": "var WRAP_CACHE_MAX=(()=>{let n=Number(process.env.PI_WRAP_CACHE_SIZE);return Number.isFinite(n)&&n>=0?n:4000})(),wrapCache=new Map;\n// Wrapping a styled line costs a grapheme walk over its ANSI tokens. A streaming block repeats every\n// unchanged line on each frame, so remember the result; callers must treat the array as read-only.\nfunction wrapTextWithAnsi(text,width){\n  if(!text||WRAP_CACHE_MAX<=0)return wrapTextWithAnsiUncached(text,width);\n  let key=width+\"\\u0000\"+text,hit=wrapCache.get(key);\n  if(hit!==void 0)return hit;\n  let out=wrapTextWithAnsiUncached(text,width);\n  wrapCache.size>=WRAP_CACHE_MAX&&wrapCache.delete(wrapCache.keys().next().value),\n  wrapCache.set(key,out);\n  return out;\n}\n"
+  },
+  "edits": [
+    {
+      "id": "streaming-code-highlight",
+      "name": "streaming code highlight",
+      "selector": [
+        "blockHighlightedCode",
+        "function wrapTextWithAnsi"
+      ],
+      "marker": "streamHighlightCode",
+      "ops": [
+        {
+          "find": "highlighted||(highlighted=this.theme.highlightCode(token.text,token.lang),this.blockHighlightedCode?.set(key,highlighted))",
+          "with": "highlighted||(highlighted=streamHighlightCode(this,token.text,token.lang),this.blockHighlightedCode?.set(key,highlighted))"
+        },
+        {
+          "append": "stream-highlight"
+        }
+      ]
+    },
+    {
+      "id": "wrapped-line-cache",
+      "name": "wrapped-line cache",
+      "selector": [
+        "blockHighlightedCode",
+        "function wrapTextWithAnsi"
+      ],
+      "marker": "wrapTextWithAnsiUncached",
+      "ops": [
+        {
+          "find": "function wrapTextWithAnsi(text,width){if(!text)return[\"\"];",
+          "with": "function wrapTextWithAnsiUncached(text,width){if(!text)return[\"\"];"
+        },
+        {
+          "find": "let fallbackLines=token.raw?wrapTextWithAnsi(token.raw,availableWidth):[];",
+          "with": "let fallbackLines=token.raw?[...wrapTextWithAnsi(token.raw,availableWidth)]:[];"
+        },
+        {
+          "insertBefore": {
+            "anchor": "function wrapSingleLine(",
+            "snippet": "wrap-cache"
+          }
+        }
+      ]
+    },
+    {
+      "id": "streaming-text-interval",
+      "name": "streaming text update interval",
+      "selector": [
+        "markdownSlots",
+        "createMarkdownTransform("
+      ],
+      "marker": "STREAM_TEXT_INTERVAL_MS",
+      "ops": [
+        {
+          "find": "var OSC133_ZONE_START=\"\\x1B]133;A\\x07\"",
+          "with": "var STREAM_TEXT_INTERVAL_MS={{stream-interval}},OSC133_ZONE_START=\"\\x1B]133;A\\x07\""
+        },
+        {
+          "find": "let markdownBlock=(kind,text,create)=>{let slot=previousSlots[this.markdownSlots.length],markdown=slot?.kind===kind?slot.markdown:create();return markdown.setText(text),this.markdownSlots.push({kind,markdown}),markdown}",
+          "with": "let markdownBlock=(kind,text,create)=>{let slot=previousSlots[this.markdownSlots.length],markdown=slot?.kind===kind?slot.markdown:create(),now=performance.now();if(isStreaming&&slot?.kind===kind&&now-(slot.at??0)<STREAM_TEXT_INTERVAL_MS)return this.markdownSlots.push(slot),markdown;return markdown.setText(text),this.markdownSlots.push({kind,markdown,at:now}),markdown}"
+        },
+        {
+          "find": "void 0,{transform:createMarkdownTransform(\"assistant\",()=>this.isStreaming",
+          "with": "void 0,{streaming:()=>this.isStreaming,transform:createMarkdownTransform(\"assistant\",()=>this.isStreaming"
+        },
+        {
+          "find": "{transform:createMarkdownTransform(\"assistant-thinking\",()=>this.isStreaming",
+          "with": "{streaming:()=>this.isStreaming,transform:createMarkdownTransform(\"assistant-thinking\",()=>this.isStreaming"
+        }
+      ]
+    }
+  ]
+}
