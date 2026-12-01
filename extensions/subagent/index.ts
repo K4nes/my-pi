@@ -2,8 +2,8 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { type Component, Text, type TUI, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 
@@ -205,6 +205,186 @@ function setAgentConfig(agent: AgentName, next: AgentConfig, ctx: ExtensionConte
 	if (saveConfigs(ctx)) ctx.ui.notify(`Saved ${agent} subagent settings.`, "info");
 }
 
+const PINNED_CHOICES = new Set(["Inherit from parent", "Custom model…", "Back"]);
+
+function matchesQuery(choice: string, query: string): boolean {
+	const haystack = choice.toLowerCase();
+	return query
+		.toLowerCase()
+		.split(/\s+/)
+		.filter(Boolean)
+		.every((term) => haystack.includes(term));
+}
+
+class FilterPicker implements Component {
+	private query = "";
+	private selected = 0;
+	private visible: string[];
+	private cacheWidth: number | undefined;
+	private cacheSelected: number | undefined;
+	private cacheQuery: string | undefined;
+	private cacheLines: readonly string[] | undefined;
+
+	constructor(
+		private readonly tui: TUI,
+		private readonly theme: Theme,
+		private readonly title: string,
+		private readonly items: string[],
+		private readonly done: (value: string | undefined) => void,
+	) {
+		this.visible = items;
+	}
+
+	invalidate(): void {
+		this.cacheWidth = undefined;
+		this.cacheSelected = undefined;
+		this.cacheQuery = undefined;
+		this.cacheLines = undefined;
+	}
+
+	private refresh(selectFirst: boolean): void {
+		const previous = this.visible[this.selected];
+		const matched = this.query
+			? this.items.filter((item) => !PINNED_CHOICES.has(item) && matchesQuery(item, this.query))
+			: this.items.filter((item) => !PINNED_CHOICES.has(item));
+		// A filter that matches no model collapses the list: stale pinned rows would let enter
+		// select "inherit" right after the user typed a model name.
+		this.visible =
+			matched.length === 0 && this.query !== ""
+				? []
+				: this.items.filter((item) => PINNED_CHOICES.has(item) || matched.includes(item));
+		const kept = selectFirst ? -1 : this.visible.indexOf(previous);
+		if (kept >= 0) this.selected = kept;
+		else {
+			const firstMatch = this.query ? this.visible.findIndex((item) => !PINNED_CHOICES.has(item)) : -1;
+			this.selected = firstMatch >= 0 ? firstMatch : 0;
+		}
+		this.invalidate();
+		this.tui.requestRender();
+	}
+
+	private move(delta: number): void {
+		if (this.visible.length === 0) return;
+		const next = Math.max(0, Math.min(this.visible.length - 1, this.selected + delta));
+		if (next === this.selected) return;
+		this.selected = next;
+		this.invalidate();
+		this.tui.requestRender();
+	}
+
+	private frameTitle(width: number): string {
+		const label = ` ${this.theme.fg("accent", this.theme.bold(truncateToWidth(this.title, Math.max(1, width - 6), "…")))} `;
+		const fill = Math.max(0, width - 3 - visibleWidth(label));
+		return this.theme.fg("borderMuted", "╭─") + label + this.theme.fg("borderMuted", `${"─".repeat(fill)}╮`);
+	}
+
+	render(width: number): readonly string[] {
+		const panelWidth = Math.min(Math.max(4, width), 96);
+		if (
+			this.cacheLines &&
+			this.cacheWidth === width &&
+			this.cacheSelected === this.selected &&
+			this.cacheQuery === this.query
+		) {
+			return this.cacheLines;
+		}
+
+		const innerWidth = Math.max(1, panelWidth - 2);
+		const side = this.theme.fg("borderMuted", "│");
+		const row = (text: string, selected = false) => {
+			const clipped = visibleWidth(text) > innerWidth ? truncateToWidth(text, innerWidth, "…") : text;
+			const padded = clipped + " ".repeat(Math.max(0, innerWidth - visibleWidth(clipped)));
+			return side + (selected ? this.theme.bg("selectedBg", padded) : padded) + side;
+		};
+		const rule = () => row(this.theme.fg("borderMuted", "─".repeat(innerWidth)));
+
+		const lines: string[] = [this.frameTitle(panelWidth), row("")];
+		const cursor = this.theme.fg("accent", "▏");
+		const query = this.query ? this.theme.fg("text", this.query) : "";
+		lines.push(row(`  ${this.theme.fg("dim", "Filter:")} ${query}${cursor}`));
+		lines.push(rule());
+
+		if (this.visible.length === 0) {
+			lines.push(row(`  ${this.theme.fg("dim", "no model matches — keep typing, ctrl+u clears, esc cancels")}`));
+		}
+		const terminalRows = this.tui.terminal?.rows ?? 24;
+		const maxRows = Math.max(4, Math.min(14, terminalRows - 10));
+		const start = Math.max(0, Math.min(this.selected - Math.floor(maxRows / 2), this.visible.length - maxRows));
+		const end = Math.min(this.visible.length, start + maxRows);
+		for (let index = start; index < end; index++) {
+			const selected = index === this.selected;
+			const prefix = selected ? `${this.theme.fg("accent", "▸")} ` : "  ";
+			lines.push(row(`${prefix}${this.theme.fg(selected ? "text" : "muted", this.visible[index] ?? "")}`, selected));
+		}
+		if (this.visible.length > maxRows) {
+			lines.push(row(`  ${this.theme.fg("dim", `${this.selected + 1}/${this.visible.length}`)}`));
+		}
+		lines.push(rule());
+		const hint = `${this.visible.length}/${this.items.length} choices · ↑↓ choose · type to filter · ctrl+u clear · enter select · esc cancel`;
+		lines.push(row(`  ${this.theme.fg("dim", hint)}`));
+		lines.push(this.theme.fg("borderMuted", `╰${"─".repeat(innerWidth)}╯`));
+
+		const leftPad = Math.max(0, Math.floor((width - panelWidth) / 2));
+		const padded = leftPad > 0 ? lines.map((line) => " ".repeat(leftPad) + line) : lines;
+		this.cacheWidth = width;
+		this.cacheSelected = this.selected;
+		this.cacheQuery = this.query;
+		this.cacheLines = padded;
+		return padded;
+	}
+
+	handleInput(data: string): void {
+		if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
+			this.done(undefined);
+			return;
+		}
+		if (matchesKey(data, "enter")) {
+			const choice = this.visible[this.selected];
+			if (choice !== undefined) this.done(choice);
+			return;
+		}
+		if (matchesKey(data, "up") || matchesKey(data, "ctrl+p")) {
+			this.move(-1);
+			return;
+		}
+		if (matchesKey(data, "down") || matchesKey(data, "ctrl+n")) {
+			this.move(1);
+			return;
+		}
+		if (matchesKey(data, "pageUp")) {
+			this.move(-10);
+			return;
+		}
+		if (matchesKey(data, "pageDown")) {
+			this.move(10);
+			return;
+		}
+		if (matchesKey(data, "ctrl+u")) {
+			this.query = "";
+			this.refresh(true);
+			return;
+		}
+		if (matchesKey(data, "backspace")) {
+			if (!this.query) return;
+			this.query = this.query.slice(0, -1);
+			this.refresh(true);
+			return;
+		}
+		// Terminal input can batch several characters (paste, fast typing); unhandled escape
+		// sequences must not leak their payload into the query.
+		if (data.startsWith("\u001b")) return;
+		const printable = Array.from(data)
+			.filter((char) => {
+				const code = char.charCodeAt(0);
+				return code >= 0x20 && code < 0x7f;
+			})
+			.join("");
+		if (!printable) return;
+		this.query += printable;
+		this.refresh(true);
+	}
+}
+
 function modelChoices(ctx: ExtensionContext): string[] {
 	const available =
 		ctx.scopedModels.length > 0
@@ -219,7 +399,9 @@ async function chooseModel(agent: AgentName, ctx: ExtensionContext): Promise<voi
 	const choices = ["Inherit from parent", ...modelChoices(ctx)];
 	if (config.model && !choices.includes(config.model)) choices.push(config.model);
 	choices.push("Custom model…", "Back");
-	const choice = await ctx.ui.select(`Model for ${agent}`, choices);
+	const choice = await ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) =>
+		new FilterPicker(tui, theme, `Model for ${agent}`, choices, done),
+	);
 	if (!choice || choice === "Back") return;
 	if (choice === "Inherit from parent") {
 		const next = { ...config };

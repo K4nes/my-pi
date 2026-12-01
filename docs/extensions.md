@@ -83,7 +83,7 @@ when the branch moved.
 | --- | --- | --- |
 | `/pi-dev` | `workbench/` | Shows every command and shortcut. |
 | `/todos [list\|add\|start\|done\|remove\|clear]` | `todos/` | Shows or changes the task list. |
-| `/subagents` | `subagent/` | Chooses the model and the effort for each subagent. |
+| `/subagents` | `subagent/` | Chooses the model (type to filter) and the effort for each subagent. |
 | `/permissions [full\|ask\|auto\|strict\|reset]` | `permissions/` | Changes the command guard. |
 | `/checkpoint [label]` | `workbench/` | Saves a snapshot of tracked files. |
 | `/checkpoints` | `workbench/` | Lists the snapshots. |
@@ -158,7 +158,9 @@ would fill your chat with a lot of text.
 
 By default, a subagent uses the model and the effort of the parent. Run
 `/subagents` to change the model, the effort, or an extra prompt for one agent.
-These settings are stored in `~/.pi/agent/pi-dev-subagents.json`.
+Type in the model list to filter it. `ctrl+u` clears the filter and `esc`
+cancels. The first matching model is selected, so `enter` picks it. These
+settings are stored in `~/.pi/agent/pi-dev-subagents.json`.
 
 ## Turn a folder off
 

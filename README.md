@@ -76,7 +76,7 @@ checkpoint entries written by that folder are still read.
 | --- | --- | --- |
 | `/pi-dev` | `workbench/` | Shows every command and shortcut. |
 | `/todos [list\|add\|start\|done\|remove\|clear]` | `todos/` | Shows or changes the task list. |
-| `/subagents` | `subagent/` | Chooses the model and the effort for each subagent. |
+| `/subagents` | `subagent/` | Chooses the model (type to filter) and the effort for each subagent. |
 | `/permissions [full\|ask\|auto\|strict\|reset]` | `permissions/` | Shows or changes the command guard. |
 | `/checkpoint [label]` | `workbench/` | Saves a snapshot of tracked files. |
 | `/checkpoints` | `workbench/` | Lists the snapshots. |
