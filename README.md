@@ -37,6 +37,7 @@ A run shows one line per tool call, then the answer:
 | Images | `image-paste/` | `ctrl+v` pastes a clipboard image. |
 | Workbench | `workbench/` | Git checkpoints and session summaries. |
 | Shared code | `shared/` | Not an extension. Types and helpers the folders import. |
+| Streaming patch | `patches/` | Optional. Data-driven patch for Pi's render loop; the installer copies it but does not apply it. |
 | Theme | `themes/pi-dev.json` | A dark theme with teal, violet, and amber colors. |
 
 ## Requirements
@@ -62,9 +63,9 @@ A run shows one line per tool call, then the answer:
 3. Start Pi again. Run `/doctor` to check the install.
 
 Already have this folder? Run `./install.sh` inside it. The installer copies
-every feature folder, `shared/`, the startup panel, and the theme, then sets
-`theme` and `quietStartup`. It keeps your other settings. Run it again after
-`git pull` to update.
+every feature folder, `shared/`, the startup panel, the theme, and the patch
+applier, then sets `theme` and `quietStartup`. It keeps your other settings.
+Run it again after `git pull` to update.
 
 Upgrading from the old single folder? The installer removes
 `extensions/pi-dev` for you. Old sessions still work: the task, permission, and

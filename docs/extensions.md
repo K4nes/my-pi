@@ -27,7 +27,7 @@ folders import it.
 | Folder | Commands | Tools | Hooks and UI |
 | --- | --- | --- | --- |
 | `footer/` | — | — | Replaces the footer and the window title. |
-| `tool-rows/` | — | — | One line per tool call; patches the message renderers. |
+| `tool-rows/` | — | — | One line per tool call. Two files draw, one file patches. |
 | `todos/` | `/todos` | `todo` | List above the editor; todo watchdog. |
 | `subagent/` | `/subagents` | `subagent` | Runs a second Pi process. |
 | `servers/` | `/servers` | — | Tracks dev servers on `tool_call` and `agent_settled`. |
@@ -125,8 +125,19 @@ Skill use has its own row, so it does not look like a file read:
 The first row comes from a `/skill-name` command. The second row means the agent
 read a `SKILL.md` file. The row shows the skill name, not the file path.
 
-`tool-rows/` replaces the render methods of two Pi components. It is the first
-folder to remove if a Pi upgrade changes how a message renders.
+`tool-rows/` has three files:
+
+| File | Role |
+| --- | --- |
+| `index.ts` | Resolver, load order, one-time notices. Public API only. |
+| `render.ts` | Row geometry, summaries, expanded detail. No Pi classes. |
+| `compact-thinking.ts` | Three prototype patches, plus `probe()` and `install()`/restore. |
+
+`compact-thinking.ts` probes the methods it needs and names the Pi versions it
+was checked against. On an unvalidated version it still installs and says so
+once. Delete that one file and rows keep drawing; only click-to-collapse goes
+away and Pi's own `ctrl+o` takes over. This is the first folder to remove if a
+Pi upgrade changes how a message renders.
 
 ## Tasks
 
@@ -169,6 +180,7 @@ again. Nothing else breaks:
 
 - Removing `footer/` restores Pi's own footer.
 - Removing `tool-rows/` restores Pi's own tool boxes.
+- Removing `tool-rows/compact-thinking.ts` keeps the rows, drops the patches.
 - Removing `image-paste/` restores Pi's own editor.
 - Removing `todos/` leaves the footer without task badges.
 - Removing `workbench/` removes the git commands and `/doctor`.
