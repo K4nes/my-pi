@@ -733,7 +733,6 @@ async function runTask(
 	try {
 		proc = spawn(child.command, child.args, {
 			cwd: ctx.cwd,
-			env: { ...process.env, PI_DEV_SUBAGENT: "1" },
 			shell: false,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
