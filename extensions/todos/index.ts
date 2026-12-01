@@ -445,7 +445,11 @@ export default function todos(pi: ExtensionAPI): void {
 		if (watchdogReminded) {
 			if (!watchdogWarned) {
 				watchdogWarned = true;
-				ctx.ui.notify(`Todo watchdog: ${pending.length} task(s) still pending.`, "warning");
+				const ids = pending.map((todo) => `#${todo.id}`).join(", ");
+				ctx.ui.notify(
+					`Todo watchdog: ${ids} still open after one reminder. Close with /todos done <id>, or /todos remove <id>.`,
+					"warning",
+				);
 			}
 			return;
 		}
@@ -454,13 +458,16 @@ export default function todos(pi: ExtensionAPI): void {
 		const list = pending
 			.map((todo) => `#${todo.id} [${todo.status}] ${todo.text}`)
 			.join("\n");
+		const calls = pending
+			.map((todo) => `  {"action":"done","id":${todo.id}}  for #${todo.id} · ${todo.text}`)
+			.join("\n");
 		return {
 			entries: [
 				...event.entries,
 				{
 					type: "custom_message",
 					customType: "pi-dev-todo-watchdog",
-					content: `Todo watchdog: ${pending.length} task(s) are still incomplete.\n${list}\n\nBefore replying, verify each task. If it is complete, call todo done <id>. If it is obsolete, call todo remove <id>. If work remains, do it. Do not finish with a stale todo list. After reconciling, send a brief reconciliation summary instead of repeating the previous final answer.`,
+					content: `Todo watchdog: ${pending.length} task(s) are still open.\n${list}\n\nCall the todo tool before you reply, with these exact arguments for each task that is finished:\n${calls}\nUse {"action":"remove","id":N} for a task that no longer applies. Use {"action":"start","id":N} and continue the work if a task is unfinished. Do not answer in prose before the tool calls. After the calls, reply with one short line naming what you closed.`,
 					display: false,
 				},
 			],
