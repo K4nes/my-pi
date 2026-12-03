@@ -51,6 +51,9 @@ interface UsageSnapshot {
 	input: number;
 	output: number;
 	rate: number | undefined;
+	cacheRead: number;
+	cacheWrite: number;
+	cacheHitRate: number | undefined;
 }
 
 let usageCache: { key: string; value: UsageSnapshot } | undefined;
@@ -62,6 +65,9 @@ function sessionUsage(ctx: ExtensionContext): UsageSnapshot {
 	let cost = 0;
 	let input = 0;
 	let output = 0;
+	let cacheRead = 0;
+	let cacheWrite = 0;
+	let cacheHitRate: number | undefined;
 	let rate: number | undefined;
 	for (const entry of branch) {
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
@@ -69,6 +75,11 @@ function sessionUsage(ctx: ExtensionContext): UsageSnapshot {
 		cost += usage?.cost?.total ?? 0;
 		input += usage?.input ?? 0;
 		output += usage?.output ?? 0;
+		cacheRead += usage?.cacheRead ?? 0;
+		cacheWrite += usage?.cacheWrite ?? 0;
+		// Latest turn only: hit rate measures whether this turn's prompt came from cache.
+		const promptTokens = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
+		cacheHitRate = promptTokens > 0 ? ((usage?.cacheRead ?? 0) / promptTokens) * 100 : undefined;
 		const generated = usage?.output ?? 0;
 		const duration = entry.message.durationMs;
 		rate = undefined;
@@ -76,8 +87,16 @@ function sessionUsage(ctx: ExtensionContext): UsageSnapshot {
 			rate = generated / (duration / 1000);
 		}
 	}
-	usageCache = { key, value: { cost, input, output, rate } };
+	usageCache = { key, value: { cost, input, output, rate, cacheRead, cacheWrite, cacheHitRate } };
 	return usageCache.value;
+}
+
+function cacheBadge(theme: Theme, usage: UsageSnapshot): string {
+	if (usage.cacheHitRate === undefined) return "";
+	if (usage.cacheRead === 0 && usage.cacheWrite === 0) return "";
+	const percent = usage.cacheHitRate;
+	const color = percent >= 80 ? "success" : percent >= 50 ? "muted" : "warning";
+	return theme.fg("muted", "cache ") + theme.fg(color, `${percent.toFixed(0)}%`);
 }
 
 function installFooter(ctx: ExtensionContext): void {
@@ -126,7 +145,10 @@ function installFooter(ctx: ExtensionContext): void {
 					if (status) leftParts.push(status);
 				}
 				const leftBottom = leftParts.join(theme.fg("borderMuted", "  "));
-				const rightBottom = contextBadge(theme, ctx);
+				const cache = cacheBadge(theme, usage);
+				const rightBottom = cache
+					? cache + theme.fg("borderMuted", "  ") + contextBadge(theme, ctx)
+					: contextBadge(theme, ctx);
 
 				if (width < 48) {
 					return [

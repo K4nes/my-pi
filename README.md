@@ -25,7 +25,7 @@ A run shows one line per tool call, then the answer:
 | Part | Folder | What it does |
 | --- | --- | --- |
 | Startup panel | `startup-panel.ts` | Loaded resources as short rows with counts. `ctrl+o` shows every name. |
-| Status footer | `footer/` | Two lines under the editor: speed, tasks, branch, folder, model, cost, context use. |
+| Status footer | `footer/` | Two lines under the editor: speed, tasks, branch, folder, model, cost, context use, cache hit. |
 | Tool rows | `tool-rows/` | One line per tool call. Click a line to open its output. |
 | Tasks | `todos/` | A `todo` tool, a live list, and `/todos`. The list clears itself when all items are done. |
 | Subagents | `subagent/` | Runs a second Pi process for one task. |
