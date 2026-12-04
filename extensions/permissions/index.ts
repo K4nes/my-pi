@@ -1,15 +1,19 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { promises as fs } from "node:fs";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
-import { classifyBashCommand } from "../shared/shell-utils.ts";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { MenuPanel } from "../shared/menu.ts";
+import { classifyBashCommandWithReason } from "../shared/shell-utils.ts";
 import { readSessionState, savePermissions, type PermissionMode } from "../shared/session-state.ts";
 import { showPanel } from "../shared/ui.ts";
 
 let permissionMode: PermissionMode = "full";
 
+const ENV_PATH = /(^|\/)\.env(\.|$)/i;
+const SAFE_ENV_NAMES = /\.(?:example|sample|template)$/i;
+
 const SENSITIVE_PATHS = [
-	/(^|\/)\.env(\.|$)/i,
 	/(^|\/)\.npmrc$/i,
 	/(^|\/)\.pypirc$/i,
 	/(^|\/)\.netrc$/i,
@@ -20,28 +24,34 @@ const SENSITIVE_PATHS = [
 	/(^|\/)(?:secrets?|credentials?)\.(?:json|ya?ml|toml|env)$/i,
 ];
 
-const SAFE_ENV_NAMES = /\.(?:example|sample|template)$/i;
-
 function isSensitivePath(path: string): boolean {
-	if (SAFE_ENV_NAMES.test(path)) return false;
+	if (ENV_PATH.test(path)) return !SAFE_ENV_NAMES.test(path);
 	return SENSITIVE_PATHS.some((pattern) => pattern.test(path));
 }
 
+/**
+ * Resolve symlinks by walking up to the deepest existing ancestor so non-existent
+ * nested paths beneath a symlink still canonicalize accurately.
+ */
 async function canonicalPath(cwd: string, rawPath: string): Promise<string> {
 	const absolute = resolve(cwd, rawPath.replace(/^@/, ""));
-	try {
-		return await fs.realpath(absolute);
-	} catch {
+	const tail: string[] = [];
+	let current = absolute;
+	while (true) {
 		try {
-			return resolve(await fs.realpath(dirname(absolute)), basename(absolute));
+			const real = await fs.realpath(current);
+			return tail.length > 0 ? join(real, ...tail.reverse()) : real;
 		} catch {
-			return absolute;
+			const parent = dirname(current);
+			if (parent === current) return absolute;
+			tail.push(basename(current));
+			current = parent;
 		}
 	}
 }
 
-function outsideWorkspace(cwd: string, absolute: string): boolean {
-	const rel = relative(cwd, absolute);
+function outsideWorkspace(canonicalCwd: string, canonicalTarget: string): boolean {
+	const rel = relative(canonicalCwd, canonicalTarget);
 	return rel.startsWith("..") || isAbsolute(rel);
 }
 
@@ -62,31 +72,76 @@ async function confirmWrite(
 	);
 }
 
-async function confirmBash(
+async function confirmShell(
 	ctx: ExtensionContext,
 	command: string,
+	reason: string | undefined,
 	allowForSession: Set<string>,
 ): Promise<boolean> {
 	if (!ctx.hasUI) return false;
 	const key = normalizeCommand(command);
 	if (allowForSession.has(key)) return true;
-	const choice = await ctx.ui.select(
-		"Dangerous command",
-		["Allow once", "Allow this command for the session", "Block"],
-		{ blockedKind: "permission" },
-	);
-	if (choice === "Allow this command for the session") {
+
+	let choice: string | undefined;
+	if (ctx.mode === "tui") {
+		choice = await ctx.ui.custom<string | undefined>(
+			(tui, theme, _keybindings, done) => {
+				const clipped = command.trim().slice(0, 400);
+				const wrappedCmd = wrapTextWithAnsi(`$ ${clipped}`, 84)
+					.slice(0, 6)
+					.map((line) => theme.fg("text", line));
+				const bodyLines = [
+					...wrappedCmd,
+					...(reason ? ["", `${theme.fg("warning", "Reason:")} ${theme.fg("muted", reason)}`] : []),
+				];
+				return new MenuPanel(
+					tui,
+					theme,
+					{
+						title: `Dangerous command · ${permissionMode} mode`,
+						bodyLines,
+						widths: [0],
+						maxWidth: 96,
+						hint: "  ↑↓/click choose · enter confirm · esc block",
+						items: [
+							{ value: "once", cells: [theme.fg("text", "Allow once")] },
+							{ value: "session", cells: [theme.fg("accent", "Allow this command for the session")] },
+							{ value: "block", cells: [theme.fg("warning", "Block")] },
+						],
+						actions: [],
+					},
+					done,
+				);
+			},
+			{ blocked: { kind: "permission", message: `Approve command: ${key.slice(0, 120)}` } },
+		);
+	} else {
+		const prompt = `Dangerous command (${reason ?? "risky"}):\n$ ${key.slice(0, 200)}`;
+		const picked = await ctx.ui.select(
+			prompt,
+			["Allow once", "Allow this command for the session", "Block"],
+			{ blockedKind: "permission" },
+		);
+		choice =
+			picked === "Allow once"
+				? "once"
+				: picked === "Allow this command for the session"
+					? "session"
+					: "block";
+	}
+
+	if (choice === "session") {
 		allowForSession.add(key);
 		return true;
 	}
-	return choice === "Allow once";
+	return choice === "once";
 }
 
 const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
 	full: "Pi default: full permissions, no prompts and no command blocking",
-	ask: "confirm dangerous bash, sensitive writes, and writes outside the workspace",
-	auto: "allow dangerous bash and outside-workspace writes; secrets and catastrophic commands stay blocked",
-	strict: "block dangerous bash, sensitive writes, and outside-workspace writes",
+	ask: "confirm dangerous shell commands, sensitive writes, and writes outside the workspace",
+	auto: "allow dangerous shell commands and outside-workspace writes; secrets and catastrophic commands stay blocked",
+	strict: "block dangerous shell commands, sensitive writes, and outside-workspace writes",
 };
 
 async function permissionsPanel(
@@ -105,6 +160,7 @@ async function permissionsPanel(
 		"",
 		theme.fg("accent", "Protected paths (ask/auto/strict only)"),
 		theme.fg("dim", "  .env*, .npmrc, .netrc, .ssh/, .git/, private keys, secrets/credentials files"),
+		theme.fg("dim", "  Note: subagent workers run in isolated Pi processes with default full permissions."),
 		"",
 		theme.fg("accent", "Session command allowlist"),
 	];
@@ -118,11 +174,16 @@ export default function permissions(pi: ExtensionAPI): void {
 	const allowForSession = new Set<string>();
 
 	pi.on("session_start", async (_event, ctx) => {
+		allowForSession.clear();
 		permissionMode = readSessionState(ctx).permissionMode;
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {
 		permissionMode = readSessionState(ctx).permissionMode;
+	});
+
+	pi.on("session_shutdown", async () => {
+		allowForSession.clear();
 	});
 
 	pi.registerCommand("permissions", {
@@ -159,10 +220,13 @@ export default function permissions(pi: ExtensionAPI): void {
 		if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
 			const rawPath = event.input.path;
 			if (!rawPath) return;
-			const absolute = await canonicalPath(ctx.cwd, rawPath);
-			const rel = relative(ctx.cwd, absolute) || basename(absolute);
+			const [canonicalCwd, absolute] = await Promise.all([
+				canonicalPath(ctx.cwd, "."),
+				canonicalPath(ctx.cwd, rawPath),
+			]);
+			const rel = relative(canonicalCwd, absolute) || basename(absolute);
 			const sensitive = isSensitivePath(rel) || isSensitivePath(rawPath);
-			const outside = outsideWorkspace(ctx.cwd, absolute);
+			const outside = outsideWorkspace(canonicalCwd, absolute);
 			if (!sensitive && !outside) return;
 
 			if (sensitive) {
@@ -187,13 +251,13 @@ export default function permissions(pi: ExtensionAPI): void {
 			return;
 		}
 
-		if (!isToolCallEventType("bash", event)) return;
+		if (!isToolCallEventType("bash", event) && !isToolCallEventType("powershell", event)) return;
 		const command = event.input.command ?? "";
-		const risk = classifyBashCommand(command);
+		const { risk, reason } = classifyBashCommandWithReason(command);
 		if (risk === "catastrophic") {
 			return {
 				block: true,
-				reason: `pi-dev blocked a catastrophic command. Review it manually: ${command.slice(0, 300)}`,
+				reason: `pi-dev blocked a catastrophic command (${reason ?? "high risk"}). Review it manually: ${command.slice(0, 300)}`,
 			};
 		}
 		if (risk !== "dangerous") return;
@@ -201,10 +265,10 @@ export default function permissions(pi: ExtensionAPI): void {
 		if (permissionMode === "strict") {
 			return {
 				block: true,
-				reason: `Strict mode blocks dangerous bash. Use /permissions ask or auto to allow it: ${command.slice(0, 300)}`,
+				reason: `Strict mode blocks dangerous shell command (${reason ?? "risky"}). Use /permissions ask or auto to allow it: ${command.slice(0, 300)}`,
 			};
 		}
-		const allowed = await confirmBash(ctx, command, allowForSession);
+		const allowed = await confirmShell(ctx, command, reason, allowForSession);
 		if (!allowed) return { block: true, reason: `User denied dangerous command: ${command.slice(0, 300)}` };
 	});
 }

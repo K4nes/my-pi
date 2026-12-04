@@ -33,9 +33,28 @@ export function decodeEntities(text: string): string {
 	});
 }
 
+export function isSupportedContentType(contentType: string): boolean {
+	if (!contentType) return true;
+	const mime = contentType.split(";")[0].trim().toLowerCase();
+	if (!mime) return true;
+	if (mime.startsWith("text/")) return true;
+	if (/^application\/(?:json|xml|javascript|ecmascript|xhtml\+xml|x-yaml|yaml|toml)$/.test(mime)) return true;
+	return /^application\/[a-z0-9.+-]+\+(?:json|xml)$/.test(mime);
+}
+
 export function htmlToText(html: string): string {
+	// Preserve indentation inside <pre> blocks by swapping them out before whitespace normalization.
+	const preBlocks: string[] = [];
 	let text = html.replace(/<(script|style|noscript|svg|template)[\s\S]*?<\/\1>/gi, " ");
 	text = text.replace(/<!--[\s\S]*?-->/g, " ");
+	text = text.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_match, inner: string) => {
+		const cleaned = decodeEntities(inner.replace(/<[^>]+>/g, ""))
+			.replace(/\r\n/g, "\n")
+			.replace(/\n{3,}/g, "\n\n")
+			.trimEnd();
+		const index = preBlocks.push(cleaned) - 1;
+		return `\n\n\u0000PRE_${index}\u0000\n\n`;
+	});
 	text = text.replace(/<(?:br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/section|\/article|\/header|\/footer)[^>]*>/gi, "\n");
 	text = text.replace(/<[^>]+>/g, " ");
 	text = decodeEntities(text);
@@ -43,6 +62,7 @@ export function htmlToText(html: string): string {
 		.split("\n")
 		.map((line) => line.replace(/[ \t\f\v]+/g, " ").trim())
 		.join("\n");
+	text = text.replace(/\u0000PRE_(\d+)\u0000/g, (_match, id: string) => preBlocks[Number(id)] ?? "");
 	return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
@@ -106,14 +126,18 @@ export function parseSearchResults(html: string, limit = 6): SearchResult[] {
 		if (text) snippets.push({ text, at: tag.index ?? 0 });
 	}
 
+	const uniqueLinks: Array<{ title: string; url: string; at: number }> = [];
 	const seen = new Set<string>();
-	const results: SearchResult[] = [];
-	for (let index = 0; index < links.length && results.length < limit; index++) {
-		const link = links[index];
+	for (const link of links) {
 		if (seen.has(link.url)) continue;
 		seen.add(link.url);
-		// Pair by position: the first snippet between this link and the next one.
-		const nextAt = links[index + 1]?.at ?? Number.POSITIVE_INFINITY;
+		uniqueLinks.push(link);
+	}
+
+	const results: SearchResult[] = [];
+	for (let index = 0; index < uniqueLinks.length && results.length < limit; index++) {
+		const link = uniqueLinks[index];
+		const nextAt = uniqueLinks[index + 1]?.at ?? Number.POSITIVE_INFINITY;
 		const snippet = snippets.find((entry) => entry.at > link.at && entry.at < nextAt)?.text ?? "";
 		results.push({ title: link.title, url: link.url, snippet });
 	}
@@ -136,19 +160,25 @@ function decodeBingUrl(href: string): string {
 export function parseBingResults(html: string, limit = 6): SearchResult[] {
 	const results: SearchResult[] = [];
 	const seen = new Set<string>();
-	for (const match of html.matchAll(/<li class=(?:"[^"]*\bb_algo\b[^"]*"|'[^']*\bb_algo\b[^']*')[\s\S]*?<\/li>/gi)) {
-		const block = match[0];
-		const anchor = block.match(/<h2[^>]*>[\s\S]*?<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+	// Split by opening `<li class="...b_algo...">` boundaries so nested sitelink `<li>`
+	// elements inside a result do not prematurely close the match.
+	const starts = [...html.matchAll(/<li\b[^>]*\bclass=(?:"[^"]*\bb_algo\b[^"]*"|'[^']*\bb_algo\b[^']*')[^>]*>/gi)];
+	for (let i = 0; i < starts.length && results.length < limit; i++) {
+		const start = starts[i].index ?? 0;
+		const end = starts[i + 1]?.index ?? html.length;
+		const block = html.slice(start, end);
+		const anchor = block.match(/<h2[^>]*>[\s\S]*?<a[^>]*\bhref=(?:"([^"]+)"|'([^']+)')[^>]*>([\s\S]*?)<\/a>/i);
 		if (!anchor) continue;
-		const url = decodeBingUrl(decodeEntities(anchor[1]));
+		const rawHref = anchor[1] ?? anchor[2];
+		if (!rawHref) continue;
+		const url = decodeBingUrl(decodeEntities(rawHref));
 		if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
-		const title = htmlToText(anchor[2]).replace(/\s+/g, " ");
+		const title = htmlToText(anchor[3]).replace(/\s+/g, " ");
 		if (!title) continue;
-		const paragraph = block.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+		const paragraph = block.match(/<p\b[^>]*>([\s\S]*?)<\/p>/i);
 		const snippet = paragraph ? htmlToText(paragraph[1]).replace(/\s+/g, " ") : "";
 		seen.add(url);
 		results.push({ title, url, snippet });
-		if (results.length >= limit) break;
 	}
 	return results;
 }
@@ -156,10 +186,15 @@ export function parseBingResults(html: string, limit = 6): SearchResult[] {
 export function isPrivateIp(address: string): boolean {
 	const ip = address.toLowerCase().split("%")[0] ?? "";
 	if (ip.includes(":")) {
-		// Only global unicast (2000::/3) is routable. Everything else is loopback,
-		// link-local, ULA, multicast, or an IPv4-mapped address such as ::ffff:7f00:1.
-		const first = Number.parseInt(ip.split(":")[0] || "0", 16);
-		return !(Number.isFinite(first) && first >= 0x2000 && first <= 0x3fff);
+		// Only global unicast (2000::/3) is routable, excluding 6to4 (2002::/16),
+		// Teredo (2001:0000::/32), and documentation (2001:db8::/32).
+		const groups = ip.split(":");
+		const first = Number.parseInt(groups[0] || "0", 16);
+		const second = Number.parseInt(groups[1] || "0", 16);
+		if (!(Number.isFinite(first) && first >= 0x2000 && first <= 0x3fff)) return true;
+		if (first === 0x2002) return true;
+		if (first === 0x2001 && (second === 0x0000 || second === 0x0db8)) return true;
+		return false;
 	}
 
 	const parts = ip.split(".");
@@ -171,6 +206,7 @@ export function isPrivateIp(address: string): boolean {
 		a === 0 ||
 		a === 10 ||
 		a === 127 ||
+		a >= 224 ||
 		(a === 169 && b === 254) ||
 		(a === 172 && b >= 16 && b <= 31) ||
 		(a === 192 && b === 168) ||

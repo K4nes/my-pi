@@ -1,11 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, readlinkSync } from "node:fs";
+import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, relative, sep } from "node:path";
 import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { MenuPanel, type MenuAction, type MenuItem } from "../shared/menu.ts";
 
-interface Listener {
+export interface Listener {
 	pid: number;
 	port: number;
 	name: string;
@@ -32,22 +32,28 @@ function run(command: string, args: string[]): string | null {
 	}
 }
 
-function parseSs(text: string): Listener[] | null {
+export function parseSs(text: string): Listener[] | null {
 	const listeners: Listener[] = [];
-	const lines = text.split("\n");
-	for (const line of lines) {
-		const match = /^\S+\s+\d+\s+\d+\s+(\S+):(\d+)\s+\S+\s+users:\(\("([^"]+)",pid=(\d+)/.exec(line);
-		if (!match) continue;
-		const port = Number(match[2]);
-		const pid = Number(match[4]);
-		if (!Number.isSafeInteger(port) || !Number.isSafeInteger(pid) || pid <= 0) continue;
-		listeners.push({ pid, port, name: match[3] });
+	let sawUsersColumn = false;
+	for (const line of text.split("\n")) {
+		const headerMatch = /^\S+\s+\d+\s+\d+\s+(\S+):(\d+)\s+\S+\s+(.*)$/.exec(line);
+		if (!headerMatch) continue;
+		const port = Number(headerMatch[2]);
+		if (!Number.isSafeInteger(port) || port <= 0) continue;
+		const rest = headerMatch[3] ?? "";
+		if (!rest.includes("users:(")) continue;
+		sawUsersColumn = true;
+		for (const proc of rest.matchAll(/\("([^"]+)",pid=(\d+)/g)) {
+			const pid = Number(proc[2]);
+			if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+			listeners.push({ pid, port, name: proc[1] });
+		}
 	}
-	if (listeners.length === 0 && /\bLISTEN\b/.test(text)) return null;
+	if (listeners.length === 0 && sawUsersColumn) return null;
 	return listeners;
 }
 
-function parseLsof(text: string): Listener[] {
+export function parseLsof(text: string): Listener[] {
 	const listeners: Listener[] = [];
 	for (const line of text.split("\n").slice(1)) {
 		const columns = line.trim().split(/\s+/);
@@ -61,7 +67,7 @@ function parseLsof(text: string): Listener[] {
 	return listeners;
 }
 
-function parseNetstat(text: string): Listener[] {
+export function parseNetstat(text: string): Listener[] {
 	const listeners: Listener[] = [];
 	for (const line of text.split("\n")) {
 		const columns = line.trim().split(/\s+/);
@@ -134,6 +140,26 @@ function isInside(base: string, path: string): boolean {
 	return rel.length > 0 && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
+/**
+ * Check whether `command` references `base` at a real path boundary so
+ * `/home/me/app-v2` does not falsely match `/home/me/app`.
+ */
+export function isProjectCommand(base: string, command: string): boolean {
+	if (!base || !command) return false;
+	const normalizedBase = base.endsWith(sep) && base.length > 1 ? base.slice(0, -1) : base;
+	let from = 0;
+	while (true) {
+		const at = command.indexOf(normalizedBase, from);
+		if (at < 0) return false;
+		const before = at === 0 ? "" : command[at - 1];
+		const after = command[at + normalizedBase.length] ?? "";
+		const validBefore = !before || /[\s"'=:]/.test(before);
+		const validAfter = !after || after === "/" || after === "\\" || /[\s"'=:]/.test(after);
+		if (validBefore && validAfter) return true;
+		from = at + normalizedBase.length;
+	}
+}
+
 function displayPath(base: string, cwd: string): string {
 	if (!cwd) return "?";
 	const home = homedir();
@@ -155,7 +181,7 @@ function discover(base: string, all: boolean): { servers: Server[]; error?: stri
 		if (seen.has(key)) continue;
 		seen.add(key);
 		const info = processInfo(listener.pid);
-		const project = isInside(base, info.cwd) || (!!base && info.command.includes(base));
+		const project = isInside(base, info.cwd) || isProjectCommand(base, info.command);
 		if (!all && !project) continue;
 		servers.push({ ...listener, ...info, project });
 	}
@@ -173,30 +199,48 @@ function isAlive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
 		return true;
-	} catch {
-		return false;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		// EPERM means the process exists, owned by another user.
+		return code === "EPERM";
 	}
 }
 
 function childrenOf(pid: number): number[] {
-	let text = "";
+	const children = new Set<number>();
 	try {
-		text = readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8");
+		const tasks = readdirSync(`/proc/${pid}/task`);
+		for (const tid of tasks) {
+			try {
+				const text = readFileSync(`/proc/${pid}/task/${tid}/children`, "utf8");
+				for (const value of text.trim().split(/\s+/)) {
+					const child = Number(value);
+					if (Number.isSafeInteger(child) && child > 0) children.add(child);
+				}
+			} catch {
+				// Task exited.
+			}
+		}
+		return [...children];
 	} catch {
-		return [];
+		// Fall back to pgrep on macOS/BSD.
 	}
-	const children: number[] = [];
-	for (const value of text.trim().split(/\s+/)) {
-		const child = Number(value);
-		if (Number.isSafeInteger(child) && child > 0) children.push(child);
+	const pgrep = run("pgrep", ["-P", String(pid)]);
+	if (!pgrep) return [];
+	for (const line of pgrep.trim().split(/\s+/)) {
+		const child = Number(line);
+		if (Number.isSafeInteger(child) && child > 0) children.add(child);
 	}
-	return children;
+	return [...children];
 }
 
 function descendants(pid: number): number[] {
 	const result: number[] = [];
+	const visited = new Set<number>([pid]);
 	const walk = (parent: number) => {
 		for (const child of childrenOf(parent)) {
+			if (visited.has(child)) continue;
+			visited.add(child);
 			result.push(child);
 			walk(child);
 		}
@@ -214,26 +258,27 @@ async function stopPid(pid: number): Promise<void> {
 		return;
 	}
 	const tree = descendants(pid);
-	for (const child of [...tree].reverse()) {
+	let lastError: NodeJS.ErrnoException | undefined;
+	const send = (target: number, sig: NodeJS.Signals) => {
 		try {
-			process.kill(child, "SIGTERM");
-		} catch {
-			// Already gone.
+			process.kill(target, sig);
+		} catch (error) {
+			const err = error as NodeJS.ErrnoException;
+			if (err.code !== "ESRCH") lastError = err;
 		}
-	}
-	try {
-		process.kill(pid, "SIGTERM");
-	} catch {
-		// Already gone.
-	}
+	};
+
+	for (const child of [...tree].reverse()) send(child, "SIGTERM");
+	send(pid, "SIGTERM");
 	await delay(500);
 	for (const target of [...tree, pid]) {
 		if (!isAlive(target)) continue;
-		try {
-			process.kill(target, "SIGKILL");
-		} catch {
-			// Already gone.
-		}
+		send(target, "SIGKILL");
+	}
+	await delay(100);
+	if (isAlive(pid)) {
+		const reason = lastError?.code === "EPERM" ? "permission denied (owned by another user)" : (lastError?.message ?? "process still alive");
+		throw new Error(`PID ${pid} could not be stopped: ${reason}.`);
 	}
 }
 
@@ -268,11 +313,12 @@ async function chooseServer(
 			theme,
 			{
 				title: "Dev servers",
-				subtitle: `${ctx.cwd} · ${servers.length} listener${servers.length === 1 ? "" : "s"}`,
+				subtitle: `${ctx.cwd} · ${servers.length} listener${servers.length === 1 ? "" : "s"}${all ? " (all)" : " (project)"}`,
 				headers: ["Port", "PID", "Process", "CWD"].map((header) => theme.fg("dim", header)),
 				widths: [10, 8, 12, 0],
 				maxFlex: 48,
 				maxWidth: 100,
+				emptyText: all ? "No listening TCP servers." : "No project servers listening. Toggle all listeners or refresh.",
 				hint: "  ↑↓/click select · enter stop · esc close",
 				items,
 				actions,
@@ -290,15 +336,21 @@ async function confirmStop(ctx: ExtensionContext, server: Server): Promise<boole
 }
 
 async function manageServers(ctx: ExtensionContext, all: boolean): Promise<void> {
+	let openedOnce = false;
 	while (true) {
 		const { servers, error } = discover(ctx.cwd, all);
-		if (servers.length === 0) {
+		if (error) {
+			ctx.ui.notify(error, "error");
+			return;
+		}
+		if (servers.length === 0 && !openedOnce) {
 			ctx.ui.notify(
-				error ?? (all ? "No listening TCP servers." : "No project servers listening. Try /servers all."),
-				error ? "error" : "info",
+				all ? "No listening TCP servers." : "No project servers listening. Try /servers all.",
+				"info",
 			);
 			return;
 		}
+		openedOnce = true;
 		const choice = await chooseServer(ctx, servers, all);
 		if (!choice || choice === "done") return;
 		if (choice === "refresh") continue;

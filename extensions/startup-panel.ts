@@ -16,7 +16,7 @@ const LABEL_WIDTH = "EXTENSIONS".length;
 const GUTTER = 2 + LABEL_WIDTH + 1;
 /** Prefixes with fewer skills than this stay in "other" instead of getting their own line. */
 const FAMILY_MIN = 3;
-const SEP = " ▪ ";
+const SEP = " · ";
 
 interface Resources {
 	context: string[];
@@ -31,15 +31,16 @@ interface Family {
 }
 
 interface HeaderComponent {
-	render(width: number): string[];
+	render(width: number): readonly string[];
 	invalidate(): void;
 	setExpanded(expanded: boolean): void;
 }
 
-// The logo keeps Pi's brand pixels; the HUD chrome below uses Cyberpunk 2077's neon palette.
+// Pi brand pixels for the small 2-row mark.
 const CORAL = rgbColor(228, 138, 122);
 const LOGO_BLUE = rgbColor(79, 142, 179);
 const LOGO_YELLOW = rgbColor(234, 182, 93);
+// Opt-in Cyberpunk neon palette via PI_STARTUP_PALETTE=neon.
 const HUD_YELLOW = rgbColor(252, 238, 10);
 const HUD_CYAN = rgbColor(0, 240, 255);
 const HUD_RED = rgbColor(255, 0, 60);
@@ -171,7 +172,7 @@ function skillFamilies(skills: string[]): Family[] {
 }
 
 /** Joins styled tokens with separators, wrapping onto new lines. `indent` holds continuation width. */
-function joinTokens(tokens: string[], indent: number, width: number, sep = SEP): string[] {
+function joinTokens(tokens: string[], indent: number, width: number, sep: string): string[] {
 	const lines: string[] = [];
 	let current = "";
 	for (const token of tokens) {
@@ -193,58 +194,78 @@ function joinTokens(tokens: string[], indent: number, width: number, sep = SEP):
 
 function createHeader(theme: Theme, resources: Resources, cwd: string): HeaderComponent {
 	let expanded = false;
+	let cacheWidth: number | undefined;
+	let cacheExpanded: boolean | undefined;
+	let cacheLines: readonly string[] | undefined;
+
+	const neon = process.env.PI_STARTUP_PALETTE === "neon";
+	const families = skillFamilies(resources.skills);
 
 	const mode = () => theme.getColorMode();
 	const paint = (color: Color, text: string) => `${foregroundAnsi(color, mode())}${text}${RESET}`;
-	const yellow = (text: string) => paint(HUD_YELLOW, text);
-	const cyan = (text: string) => paint(HUD_CYAN, text);
-	const red = (text: string) => paint(HUD_RED, text);
-	const label = (text: string) => yellow(text.toUpperCase().padEnd(LABEL_WIDTH));
+
+	const primary = (text: string) => (neon ? paint(HUD_YELLOW, text) : theme.fg("mdHeading", text));
+	const accent = (text: string) => (neon ? paint(HUD_CYAN, text) : theme.fg("accent", text));
+	const bullet = (text: string) => (neon ? paint(HUD_RED, text) : theme.fg("customMessageLabel", text));
+	const sep = neon ? " ▪ " : theme.fg("borderMuted", SEP);
+	const subSep = neon ? " ▫ " : theme.fg("borderMuted", " · ");
+	const label = (text: string) => primary(text.toUpperCase().padEnd(LABEL_WIDTH));
 
 	const rows = (name: string, width: number, tokens: string[]): string[] => {
 		if (tokens.length === 0) return [];
-		const head = `${red("▸")} ${label(name)} `;
+		const head = `${bullet("▸")} ${label(name)} `;
 		const indent = " ".repeat(GUTTER);
-		return joinTokens(tokens, GUTTER, width).map((line, index) => (index === 0 ? head : indent) + line);
+		return joinTokens(tokens, GUTTER, width, sep).map((line, index) => (index === 0 ? head : indent) + line);
 	};
 
 	const collapsedSkills = (): string[] => {
-		const tokens = [cyan(String(resources.skills.length))];
-		for (const family of skillFamilies(resources.skills)) {
-			tokens.push(`${theme.fg("muted", family.name)} ${cyan(String(family.items.length))}`);
+		const tokens = [accent(String(resources.skills.length))];
+		for (const family of families) {
+			tokens.push(`${theme.fg("muted", family.name)} ${accent(String(family.items.length))}`);
 		}
 		return tokens;
 	};
 
 	const expandedSkills = (width: number): string[] => {
-		const families = skillFamilies(resources.skills);
-		const nameWidth = Math.max(...families.map((family) => family.name.length)) + 2;
+		const nameWidth = Math.max(1, ...families.map((family) => family.name.length)) + 2;
 		const nameGutter = GUTTER + nameWidth;
-		const lines = [`${red("▸")} ${label("skills")} ${cyan(String(resources.skills.length))}`];
+		const lines = [`${bullet("▸")} ${label("skills")} ${accent(String(resources.skills.length))}`];
 		for (const family of families) {
 			const prefix = family.name === "other" ? "" : `${family.name}-`;
 			const tokens = family.items.map((item) =>
 				theme.fg("muted", prefix && item.startsWith(prefix) ? item.slice(prefix.length) : item),
 			);
-			joinTokens(tokens, nameGutter, width, " ▫ ").forEach((line, index) => {
+			joinTokens(tokens, nameGutter, width, subSep).forEach((line, index) => {
 				const lead =
-					index === 0 ? `${" ".repeat(GUTTER)}${yellow(family.name.padEnd(nameWidth))}` : " ".repeat(nameGutter);
+					index === 0 ? `${" ".repeat(GUTTER)}${primary(family.name.padEnd(nameWidth))}` : " ".repeat(nameGutter);
 				lines.push(lead + line);
 			});
 		}
 		return lines;
 	};
 
-	const hint = (key: string, action: string) => `${yellow(key)} ${theme.fg("muted", action)}`;
+	const hint = (key: string, action: string) => `${accent(key)} ${theme.fg("dim", action)}`;
+
+	const invalidate = () => {
+		cacheWidth = undefined;
+		cacheExpanded = undefined;
+		cacheLines = undefined;
+	};
 
 	return {
 		setExpanded(value: boolean) {
+			if (expanded === value) return;
 			expanded = value;
+			invalidate();
 		},
-		invalidate() {},
-		render(width: number): string[] {
+		invalidate,
+		render(width: number): readonly string[] {
+			if (cacheLines && cacheWidth === width && cacheExpanded === expanded) {
+				return cacheLines;
+			}
+
 			const logo = logoLines(theme);
-			const version = yellow(`v${VERSION}`);
+			const version = primary(`v${VERSION}`);
 			const lines: string[] = [logo ? `${logo[0]} ${version}` : `${wordmark(theme)} ${version}`];
 			if (logo) lines.push(logo[1]);
 
@@ -259,14 +280,14 @@ function createHeader(theme: Theme, resources: Resources, cwd: string): HeaderCo
 				lines.push(...(expanded ? expandedSkills(width) : rows("skills", width, collapsedSkills())));
 			}
 			const withCount = (size: number, tokens: string[]) =>
-				size > 0 ? [cyan(String(size)), ...tokens] : tokens;
+				size > 0 ? [accent(String(size)), ...tokens] : tokens;
 			lines.push(
 				...rows(
 					"prompts",
 					width,
 					withCount(
 						resources.prompts.length,
-						resources.prompts.map((name) => cyan(`/${name}`)),
+						resources.prompts.map((name) => accent(`/${name}`)),
 					),
 				),
 			);
@@ -283,14 +304,18 @@ function createHeader(theme: Theme, resources: Resources, cwd: string): HeaderCo
 
 			lines.push(
 				[
-					hint("CTRL+O", expanded ? "COLLAPSE" : "EXPAND"),
-					hint("/", "CMD"),
-					hint("!", "SHELL"),
-					hint("CTRL+C", "ABORT"),
-				].join("  "),
+					hint("ctrl+o", expanded ? "collapse" : "expand"),
+					hint("/", "cmd"),
+					hint("!", "shell"),
+					hint("ctrl+c", "abort"),
+				].join(theme.fg("borderMuted", " · ")),
 			);
 
-			return lines.map((line) => truncateToWidth(line, width, "…"));
+			const clipped = lines.map((line) => truncateToWidth(line, width, "…"));
+			cacheWidth = width;
+			cacheExpanded = expanded;
+			cacheLines = clipped;
+			return clipped;
 		},
 	};
 }

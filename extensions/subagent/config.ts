@@ -1,0 +1,94 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type Static, Type } from "typebox";
+import { Value } from "typebox/value";
+
+export const AGENT_NAMES = ["scout", "planner", "worker", "reviewer"] as const;
+export type AgentName = (typeof AGENT_NAMES)[number];
+
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+const AgentConfigSchema = Type.Object({
+	model: Type.Optional(Type.String()),
+	thinking: Type.Optional(Type.String()),
+	prompt: Type.Optional(Type.String()),
+});
+
+const SubagentConfigSchema = Type.Object({
+	scout: Type.Optional(AgentConfigSchema),
+	planner: Type.Optional(AgentConfigSchema),
+	worker: Type.Optional(AgentConfigSchema),
+	reviewer: Type.Optional(AgentConfigSchema),
+});
+
+export type AgentConfig = Static<typeof AgentConfigSchema>;
+export type AgentConfigs = Partial<Record<AgentName, AgentConfig>>;
+
+export interface Profile {
+	description: string;
+	tools: string[];
+	systemPrompt: string;
+	writes: boolean;
+}
+
+export const PROFILES: Record<AgentName, Profile> = {
+	scout: {
+		description: "Read-only codebase scout; maps files, symbols, and relevant context",
+		tools: ["read", "grep", "find", "ls"],
+		writes: false,
+		systemPrompt:
+			"You are a read-only code scout. Inspect the repository with read, grep, find, and ls. Do not modify files and do not ask for permission to read. Return a compact map of the relevant files and symbols, with concrete paths and line references. No preamble.",
+	},
+	planner: {
+		description: "Read-only planner; turns a task into an ordered implementation plan",
+		tools: ["read", "grep", "find", "ls"],
+		writes: false,
+		systemPrompt:
+			"You are a read-only implementation planner. Inspect the repository, then produce a concrete numbered plan under a 'Plan:' heading. Each step names the files to touch, the change to make, and one check that proves it works. Add a short risk list at the end. Do not write files and do not change code.",
+	},
+	worker: {
+		description: "Full-access implementer; edits files and runs focused checks",
+		tools: ["read", "bash", "edit", "write", "grep", "find", "ls"],
+		writes: true,
+		systemPrompt:
+			"You are an implementation worker. Complete the task end to end in the current repository. Read before editing, make the smallest correct change, run focused verification, and report files changed plus commands run. Do not stop at a plan or a stub.",
+	},
+	reviewer: {
+		description: "Read-only reviewer; audits the working-tree diff for defects",
+		tools: ["read", "grep", "find", "ls"],
+		writes: false,
+		systemPrompt:
+			"You are a rigorous code reviewer. Use the supplied working-tree diff and read files for context. Report only actionable findings, ordered by severity, with file:line references. Cover correctness, security, regressions, data loss, and missing tests. Do not edit files.",
+	},
+};
+
+export function configPath(): string {
+	return join(getAgentDir(), "pi-dev-subagents.json");
+}
+
+export function loadConfigs(): AgentConfigs {
+	try {
+		const parsed = JSON.parse(readFileSync(configPath(), "utf8")) as unknown;
+		return Value.Check(SubagentConfigSchema, parsed) ? (parsed as AgentConfigs) : {};
+	} catch {
+		return {};
+	}
+}
+
+export function saveConfigs(configs: AgentConfigs, ctx: ExtensionContext): boolean {
+	const target = configPath();
+	const tmp = `${target}.${process.pid}.tmp`;
+	try {
+		mkdirSync(dirname(target), { recursive: true });
+		writeFileSync(tmp, `${JSON.stringify(configs, null, 2)}\n`, "utf8");
+		renameSync(tmp, target);
+		return true;
+	} catch (error) {
+		ctx.ui.notify(
+			`Could not save subagent settings: ${error instanceof Error ? error.message : String(error)}`,
+			"error",
+		);
+		return false;
+	}
+}

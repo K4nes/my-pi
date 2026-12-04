@@ -1,0 +1,456 @@
+import { type ChildProcess, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { basename } from "node:path";
+import type { Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type AgentConfig, type AgentName, loadConfigs, PROFILES, type Profile } from "./config.ts";
+
+export interface Usage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+}
+
+export interface AgentResult {
+	agent: AgentName;
+	model: string | undefined;
+	task: string;
+	status: "running" | "completed" | "failed" | "aborted";
+	output: string;
+	error: string | undefined;
+	toolCalls: number;
+	lastTool?: string;
+	usage: Usage;
+	durationMs: number;
+	exitCode: number | null;
+}
+
+export interface SubagentDetails {
+	results: AgentResult[];
+	isError: boolean;
+}
+
+export interface TaskRequest {
+	agent: AgentName;
+	task: string;
+	context?: string;
+}
+
+export function clip(text: string, limit: number): string {
+	if (text.length <= limit) return text;
+	return `${text.slice(0, limit)}\n\n[truncated ${text.length - limit} chars]`;
+}
+
+function invocation(args: string[]): { command: string; args: string[] } {
+	const script = process.argv[1];
+	const virtual =
+		!script ||
+		script.startsWith("/$bunfs/root/") ||
+		/^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(script);
+	if (script && !virtual && existsSync(script)) {
+		return { command: process.execPath, args: [script, ...args] };
+	}
+	const executable = basename(process.execPath).toLowerCase();
+	if (/^(node|bun)(\.exe)?$/.test(executable)) return { command: "pi", args };
+	return { command: process.execPath, args };
+}
+
+/**
+ * Build CLI arguments for the child Pi process. The prompt itself is piped via
+ * stdin rather than passed in argv to avoid `E2BIG` on large diffs and leaking
+ * repository contents into `ps` output.
+ */
+function childArgs(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	profile: Profile,
+	config: AgentConfig | undefined,
+): string[] {
+	const extraPrompt = config?.prompt?.trim();
+	const systemPrompt = extraPrompt
+		? `${profile.systemPrompt}\n\nAdditional instructions from the parent:\n${extraPrompt}`
+		: profile.systemPrompt;
+	const args = [
+		"--mode",
+		"json",
+		"-p",
+		"--no-session",
+		"--no-extensions",
+		"--no-mcp",
+		"--no-approve",
+		"--no-skills",
+		"--tools",
+		profile.tools.join(","),
+		"--append-system-prompt",
+		systemPrompt,
+	];
+	const configuredModel = config?.model?.trim();
+	if (configuredModel) args.push("--model", configuredModel);
+	else if (ctx.model) args.push("--model", `${ctx.model.provider}/${ctx.model.id}`);
+	const configuredThinking = config?.thinking?.trim();
+	const thinking =
+		configuredThinking && configuredThinking !== "inherit" ? configuredThinking : pi.getThinkingLevel();
+	if (thinking) args.push("--thinking", thinking);
+	return args;
+}
+
+function buildPrompt(profile: Profile, request: TaskRequest, cwd: string): string {
+	const sections = [
+		`You are the "${request.agent}" subagent working in ${cwd}.`,
+		request.context ? `Parent context:\n${request.context}` : "",
+		`Task:\n${request.task}`,
+		profile.writes
+			? "Rules: work only in the current repository; never touch secrets or VCS internals; run focused checks; return the final result, not progress narration."
+			: "Rules: read-only. Do not modify files or run mutating commands. Return the final result, not progress narration.",
+	];
+	return sections.filter(Boolean).join("\n\n");
+}
+
+function gitErrorLine(result: { code: number; stderr: string }, fallback: string): string {
+	const line = result.stderr
+		.split("\n")
+		.map((entry) => entry.trim())
+		.find(Boolean);
+	return (line ?? fallback).replace(/^(fatal|error|warning):\s*/i, "");
+}
+
+async function workingTreeDiff(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	signal: AbortSignal | undefined,
+): Promise<string> {
+	const status = await pi.exec("git", ["status", "--short"], { cwd: ctx.cwd, timeout: 5_000, signal });
+	if (status.code !== 0) {
+		return `(no working-tree snapshot: ${gitErrorLine(status, `git status exited with code ${status.code}`)})`;
+	}
+	const diffOptions = { cwd: ctx.cwd, timeout: 15_000, signal };
+	let diff = await pi.exec("git", ["diff", "--no-color", "--no-ext-diff", "HEAD"], diffOptions);
+	const warnings: string[] = [];
+	if (diff.code !== 0) {
+		warnings.push(
+			`Warning: \`git diff HEAD\` failed with code ${diff.code}: ${gitErrorLine(diff, "unknown error")}`,
+		);
+		diff = await pi.exec("git", ["diff", "--no-color", "--no-ext-diff"], diffOptions);
+		if (diff.code !== 0) {
+			warnings.push(`Warning: \`git diff\` failed with code ${diff.code}: ${gitErrorLine(diff, "unknown error")}`);
+		}
+	}
+	const body = [
+		warnings.join("\n"),
+		status.stdout.trim() ? `Status:\n${status.stdout.trim()}` : "",
+		diff.stdout.trim(),
+	]
+		.filter(Boolean)
+		.join("\n\n");
+	return body ? clip(body, 30_000) : "(working tree is clean)";
+}
+
+interface PartialState {
+	text: string;
+	toolCalls: number;
+	lastTool: string | undefined;
+	usage: Usage;
+	stopReason: string | undefined;
+	error: string | undefined;
+}
+
+function parseEventLine(line: string, result: PartialState): boolean {
+	if (!line.trim()) return false;
+	let event: unknown;
+	try {
+		event = JSON.parse(line);
+	} catch {
+		return false;
+	}
+	if (typeof event !== "object" || event === null) return false;
+	const type = "type" in event ? event.type : undefined;
+
+	if (type === "tool_execution_start" && "toolName" in event && typeof event.toolName === "string") {
+		result.lastTool = event.toolName;
+		return true;
+	}
+
+	if (type !== "message_end" || !("message" in event)) return false;
+	const message = event.message;
+	if (typeof message !== "object" || message === null) return false;
+	if (!("role" in message) || message.role !== "assistant") return false;
+
+	const usage = "usage" in message ? message.usage : undefined;
+	if (typeof usage === "object" && usage !== null) {
+		if ("input" in usage && typeof usage.input === "number") result.usage.input += usage.input;
+		if ("output" in usage && typeof usage.output === "number") result.usage.output += usage.output;
+		if ("cacheRead" in usage && typeof usage.cacheRead === "number") result.usage.cacheRead += usage.cacheRead;
+		if ("cacheWrite" in usage && typeof usage.cacheWrite === "number") result.usage.cacheWrite += usage.cacheWrite;
+		if ("cost" in usage && typeof usage.cost === "object" && usage.cost !== null) {
+			if ("total" in usage.cost && typeof usage.cost.total === "number") result.usage.cost += usage.cost.total;
+		}
+	}
+	if ("stopReason" in message && typeof message.stopReason === "string") result.stopReason = message.stopReason;
+	if ("errorMessage" in message && typeof message.errorMessage === "string") result.error = message.errorMessage;
+
+	const content = "content" in message ? message.content : undefined;
+	if (!Array.isArray(content)) return true;
+	let text = "";
+	for (const block of content) {
+		if (typeof block !== "object" || block === null) continue;
+		if ("type" in block && block.type === "toolCall") {
+			result.toolCalls++;
+			if ("name" in block && typeof block.name === "string") result.lastTool = block.name;
+		}
+		if ("type" in block && block.type === "text" && "text" in block && typeof block.text === "string") {
+			text += block.text;
+		}
+	}
+	if (text.trim()) result.text = text;
+	return true;
+}
+
+function killProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
+	if (proc.exitCode !== null || proc.signalCode !== null) return;
+	const pid = proc.pid;
+	if (pid && process.platform !== "win32") {
+		try {
+			// Negative PID kills the entire process group created by detached: true.
+			process.kill(-pid, signal);
+			return;
+		} catch {
+			// Fall back to direct child kill.
+		}
+	}
+	try {
+		proc.kill(signal);
+	} catch {
+		// Already exited.
+	}
+}
+
+export async function runTask(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	request: TaskRequest,
+	signal: AbortSignal | undefined,
+	onProgress?: (snapshot: AgentResult) => void,
+): Promise<AgentResult> {
+	// Always read latest config from disk so edits in other sessions take effect immediately.
+	const configs = loadConfigs();
+	const profile = PROFILES[request.agent];
+	const config = configs[request.agent];
+	const model = config?.model?.trim() || (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+	const started = Date.now();
+	const partial: PartialState = {
+		text: "",
+		toolCalls: 0,
+		lastTool: undefined,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+		stopReason: undefined,
+		error: undefined,
+	};
+
+	const snapshot = (
+		status: AgentResult["status"],
+		error: string | undefined = undefined,
+		exitCode: number | null = null,
+		output = partial.text,
+	): AgentResult => ({
+		agent: request.agent,
+		model,
+		task: request.task,
+		status,
+		output,
+		error,
+		toolCalls: partial.toolCalls,
+		lastTool: partial.lastTool,
+		usage: { ...partial.usage },
+		durationMs: Date.now() - started,
+		exitCode,
+	});
+
+	if (signal?.aborted) return snapshot("aborted", "Subagent was aborted before starting.");
+	onProgress?.(snapshot("running"));
+
+	let prompt = buildPrompt(profile, request, ctx.cwd);
+	if (request.agent === "reviewer") {
+		try {
+			prompt = `Working tree snapshot:\n${await workingTreeDiff(pi, ctx, signal)}\n\n${prompt}`;
+		} catch (error) {
+			return snapshot(
+				"failed",
+				`Could not capture the working-tree diff: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		if (signal?.aborted) return snapshot("aborted", "Subagent was aborted before starting.");
+	}
+
+	const args = childArgs(pi, ctx, profile, config);
+	const child = invocation(args);
+	const controller = new AbortController();
+	let timedOut = false;
+	let stderr = "";
+	let buffer = "";
+	let killTimer: NodeJS.Timeout | undefined;
+	const timeout = setTimeout(() => {
+		timedOut = true;
+		controller.abort();
+	}, 10 * 60_000);
+	timeout.unref?.();
+
+	const abort = () => {
+		if (timedOut) return;
+		controller.abort();
+	};
+
+	const { promise, resolve } = Promise.withResolvers<AgentResult>();
+	let settled = false;
+	const finish = (result: AgentResult) => {
+		if (settled) return;
+		settled = true;
+		clearTimeout(timeout);
+		clearTimeout(killTimer);
+		signal?.removeEventListener("abort", abort);
+		onProgress?.(result);
+		resolve(result);
+	};
+
+	let proc: ChildProcess;
+	try {
+		proc = spawn(child.command, child.args, {
+			cwd: ctx.cwd,
+			shell: false,
+			detached: process.platform !== "win32",
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+	} catch (error) {
+		finish(snapshot("failed", error instanceof Error ? error.message : String(error)));
+		return promise;
+	}
+
+	// Pipe prompt over stdin and close immediately.
+	proc.stdin?.on("error", () => {
+		// Ignore EPIPE if child exits before consuming stdin.
+	});
+	proc.stdin?.end(prompt);
+
+	const kill = () => {
+		killProcessTree(proc, "SIGTERM");
+		killTimer = setTimeout(() => killProcessTree(proc, "SIGKILL"), 3_000);
+		killTimer.unref?.();
+	};
+	controller.signal.addEventListener("abort", kill, { once: true });
+
+	proc.stdout?.on("data", (data: Buffer) => {
+		const lines = data.toString().split("\n");
+		lines[0] = buffer + (lines[0] ?? "");
+		buffer = lines.pop() ?? "";
+		let progressed = false;
+		for (const line of lines) {
+			if (parseEventLine(line, partial)) progressed = true;
+		}
+		if (progressed) onProgress?.(snapshot("running"));
+	});
+	proc.stderr?.on("data", (data: Buffer) => {
+		if (stderr.length < 12_000) stderr += data.toString().slice(0, 12_000 - stderr.length);
+	});
+	proc.on("error", (error) => finish(snapshot("failed", error.message)));
+	proc.on("close", (code, terminationSignal) => {
+		if (buffer.trim()) parseEventLine(buffer, partial);
+		if (timedOut) {
+			finish(snapshot("failed", "Subagent timed out after 10 minutes.", code));
+			return;
+		}
+		if (controller.signal.aborted) {
+			finish(snapshot("aborted", "Subagent was aborted by the parent.", code));
+			return;
+		}
+		if (terminationSignal) {
+			finish(snapshot("failed", `Subagent terminated by ${terminationSignal}.`, code));
+			return;
+		}
+		if (code !== 0) {
+			finish(snapshot("failed", partial.error || stderr.trim() || `Subagent exited with code ${code}.`, code));
+			return;
+		}
+		if (partial.stopReason === "error" || partial.stopReason === "aborted") {
+			finish(snapshot("failed", partial.error || `Subagent stopped with reason ${partial.stopReason}.`, code));
+			return;
+		}
+		const output = partial.text || "(no final text)";
+		const truncated =
+			partial.stopReason === "length"
+				? "\n\n[output truncated: the subagent reached its output token limit]"
+				: "";
+		finish(snapshot("completed", undefined, code, `${clip(output, 24_000)}${truncated}`));
+	});
+
+	if (signal) {
+		if (signal.aborted) abort();
+		else signal.addEventListener("abort", abort, { once: true });
+	}
+	return promise;
+}
+
+export async function runPool<T>(
+	items: T[],
+	concurrency: number,
+	run: (item: T, index: number) => Promise<AgentResult>,
+): Promise<AgentResult[]> {
+	const results = new Array<AgentResult>(items.length);
+	let next = 0;
+	const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+		while (true) {
+			const index = next++;
+			if (index >= items.length) return;
+			results[index] = await run(items[index], index);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+
+export function formatResult(result: AgentResult): string {
+	const seconds = (result.durationMs / 1_000).toFixed(1);
+	const usage =
+		result.usage.input + result.usage.output > 0 ? ` · ↑${result.usage.input} ↓${result.usage.output}` : "";
+	const header = `## ${result.agent}${result.model ? ` · ${result.model}` : ""} · ${result.status} · ${seconds}s${usage}`;
+	const body =
+		result.status === "completed"
+			? result.output || "(no output)"
+			: [result.error, result.output].filter(Boolean).join("\n\n") || "(no output)";
+	return `${header}\n\n${body}`;
+}
+
+export function aggregateUsage(results: AgentResult[]): PiUsage | undefined {
+	let input = 0;
+	let output = 0;
+	let cacheRead = 0;
+	let cacheWrite = 0;
+	let costTotal = 0;
+	for (const item of results) {
+		input += item.usage.input;
+		output += item.usage.output;
+		cacheRead += item.usage.cacheRead;
+		cacheWrite += item.usage.cacheWrite;
+		costTotal += item.usage.cost;
+	}
+	const totalTokens = input + output + cacheRead + cacheWrite;
+	if (totalTokens === 0 && costTotal === 0) return undefined;
+	return {
+		input,
+		output,
+		cacheRead,
+		cacheWrite,
+		totalTokens,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: costTotal },
+	};
+}
+
+/**
+ * Determine safe concurrency for a batch: up to 4 read-only tasks run in
+ * parallel, while any batch containing a writer (`worker`) serializes so
+ * readers never observe half-written files.
+ */
+export function batchConcurrency(requests: TaskRequest[]): number {
+	const hasWriter = requests.some((request) => PROFILES[request.agent].writes);
+	return hasWriter ? 1 : Math.min(4, requests.length);
+}

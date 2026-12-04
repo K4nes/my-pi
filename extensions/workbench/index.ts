@@ -1,7 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, VERSION } from "@earendil-works/pi-coding-agent";
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
 	type Checkpoint,
@@ -27,37 +26,72 @@ function addBlock(lines: string[], text: string, style: (line: string) => string
 	}
 }
 
-function terminalNotify(title: string, body: string): void {
-	const clean = body.replace(/[\x07\x1b;\r\n]/g, " ").slice(0, 160);
-	if (process.env.KITTY_WINDOW_ID) {
-		process.stdout.write(`\x1b]99;i=pi-dev:d=0;${title}\x1b\\`);
-		process.stdout.write(`\x1b]99;i=pi-dev:p=body;${clean}\x1b\\`);
+function sanitizeOsc(value: string, maxLen: number): string {
+	return value.replace(/[\x07\x1b;\r\n]/g, " ").slice(0, maxLen);
+}
+
+function writeOsc(sequence: string): void {
+	if (process.env.TMUX) {
+		const escaped = sequence.replaceAll("\x1b", "\x1b\x1b");
+		process.stdout.write(`\x1bPtmux;${escaped}\x1b\\`);
 	} else {
-		process.stdout.write(`\x1b]777;notify;${title};${clean}\x07`);
+		process.stdout.write(sequence);
 	}
+}
+
+function terminalNotify(title: string, body: string): void {
+	const cleanTitle = sanitizeOsc(title, 60);
+	const cleanBody = sanitizeOsc(body, 160);
+	if (process.env.KITTY_WINDOW_ID) {
+		writeOsc(`\x1b]99;i=pi-dev:d=0;${cleanTitle}\x1b\\`);
+		writeOsc(`\x1b]99;i=pi-dev:p=body;${cleanBody}\x1b\\`);
+	} else {
+		writeOsc(`\x1b]777;notify;${cleanTitle};${cleanBody}\x07`);
+	}
+}
+
+function labelFromStashSubject(subject: string): string {
+	const match = /pi-dev:\s*(.+)$/.exec(subject);
+	if (match?.[1]?.trim()) return match[1].trim();
+	return "checkpoint";
+}
+
+function parseEntryTimestamp(raw: unknown): number | undefined {
+	if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+	if (typeof raw === "string") {
+		const parsed = Date.parse(raw);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return undefined;
 }
 
 async function syncCheckpoints(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 	const result = await git(pi, ctx, [
 		"for-each-ref",
-		"--format=%(refname) %(objectname) %(creatordate:unix)",
+		"--format=%(refname)\t%(objectname)\t%(creatordate:unix)\t%(subject)",
 		"refs/pi-dev/checkpoints",
 	]);
 	if (result.code !== 0) return;
-	const known = new Set(checkpoints.map((checkpoint) => checkpoint.ref));
+	const liveRefs = new Set<string>();
+	const known = new Map(checkpoints.map((checkpoint) => [checkpoint.ref, checkpoint]));
 	for (const line of result.stdout.split("\n")) {
-		const [ref, sha, created] = line.trim().split(/\s+/);
-		if (!ref || !sha || !created || known.has(ref)) continue;
+		if (!line.trim()) continue;
+		const [ref, sha, created, subject = ""] = line.split("\t");
+		if (!ref || !sha || !created) continue;
+		liveRefs.add(ref);
+		if (known.has(ref)) continue;
 		const createdAt = Number(created) * 1_000;
 		if (!Number.isFinite(createdAt)) continue;
 		checkpoints.push({
 			id: ref.split("/").pop() ?? ref,
-			label: "checkpoint",
+			label: labelFromStashSubject(subject),
 			sha,
 			ref,
 			createdAt,
 		});
 	}
+	// Drop entries whose git ref was pruned externally.
+	checkpoints = checkpoints.filter((checkpoint) => liveRefs.has(checkpoint.ref));
 	checkpoints.sort((a, b) => a.createdAt - b.createdAt);
 }
 
@@ -96,6 +130,34 @@ async function createCheckpoint(
 	ctx.ui.notify(`Checkpoint ${id} created (${sha.slice(0, 8)}).`, "info");
 }
 
+async function pruneCheckpoints(pi: ExtensionAPI, ctx: ExtensionContext, keepRaw: string): Promise<void> {
+	await syncCheckpoints(pi, ctx);
+	const keep = keepRaw ? Number(keepRaw) : 10;
+	if (!Number.isSafeInteger(keep) || keep < 0) {
+		ctx.ui.notify("Usage: /checkpoints prune [keep>=0] (default 10)", "warning");
+		return;
+	}
+	if (checkpoints.length <= keep) {
+		ctx.ui.notify(`Nothing to prune (${checkpoints.length} checkpoint(s), keeping ${keep}).`, "info");
+		return;
+	}
+	const toDelete = checkpoints.slice(0, checkpoints.length - keep);
+	if (ctx.hasUI) {
+		const ok = await ctx.ui.confirm(
+			"Prune checkpoints?",
+			`Delete ${toDelete.length} older checkpoint ref(s) and keep the latest ${keep}?`,
+		);
+		if (!ok) return;
+	}
+	let deleted = 0;
+	for (const checkpoint of toDelete) {
+		const res = await git(pi, ctx, ["update-ref", "-d", checkpoint.ref], 5_000);
+		if (res.code === 0) deleted++;
+	}
+	await syncCheckpoints(pi, ctx);
+	ctx.ui.notify(`Pruned ${deleted} checkpoint(s); ${checkpoints.length} remaining.`, "info");
+}
+
 async function checkpointPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 	await syncCheckpoints(pi, ctx);
 	const { theme } = ctx.ui;
@@ -109,7 +171,7 @@ async function checkpointPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise
 				`${theme.fg("dim", `[${index + 1}]`)} ${theme.fg("accent", checkpoint.sha.slice(0, 8))} ${theme.fg("muted", checkpoint.label)} ${theme.fg("dim", time)}`,
 			);
 		}
-		lines.push("", theme.fg("dim", "/rewind <n> applies a checkpoint onto the current tree."));
+		lines.push("", theme.fg("dim", "/rewind <n> applies a checkpoint · /checkpoints prune [keep] cleans old refs."));
 	}
 	await showPanel(ctx, "Checkpoints", lines);
 }
@@ -143,7 +205,12 @@ async function rewind(
 	if (!ok) return;
 
 	await ctx.waitForIdle();
-	const status = await git(pi, ctx, ["status", "--porcelain"], 10_000);
+	const [status, beforeTop] = await Promise.all([
+		git(pi, ctx, ["status", "--porcelain"], 10_000),
+		git(pi, ctx, ["rev-parse", "-q", "--verify", "stash@{0}"], 5_000),
+	]);
+	const previousStash = beforeTop.code === 0 ? beforeTop.stdout.trim() : "";
+
 	let preRewind: string | undefined;
 	if (status.code === 0 && status.stdout.trim()) {
 		const pushed = await git(
@@ -157,19 +224,29 @@ async function rewind(
 			return;
 		}
 		const saved = await git(pi, ctx, ["rev-parse", "-q", "--verify", "stash@{0}"], 5_000);
-		preRewind = saved.stdout.trim() || undefined;
+		const afterStash = saved.code === 0 ? saved.stdout.trim() : "";
+		// Only record preRewind when stash push actually created a new stash entry.
+		if (afterStash && afterStash !== previousStash) {
+			preRewind = afterStash;
+		}
 	}
 
 	const applied = await git(pi, ctx, ["stash", "apply", checkpoint.sha], 60_000);
 	if (applied.code !== 0) {
 		let recovered = false;
+		// Reset conflicted tracked files before restoring preRewind so stash apply succeeds cleanly.
+		await git(pi, ctx, ["reset", "--hard", "HEAD"], 15_000);
 		if (preRewind) {
 			const restore = await git(pi, ctx, ["stash", "apply", preRewind], 60_000);
 			recovered = restore.code === 0;
 		}
 		ctx.ui.notify(
 			`Restore failed:\n${applied.stderr.trim() || applied.stdout.trim()}\n\n${
-				recovered ? "Your previous changes were restored." : "Previous changes remain in the stash if one was created."
+				recovered
+					? "Your previous changes were restored."
+					: preRewind
+						? `Previous changes remain in the stash (${preRewind.slice(0, 8)}).`
+						: "Working tree reset to HEAD."
 			}`,
 			"error",
 		);
@@ -185,9 +262,9 @@ async function rewind(
 
 async function diffPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 	const { theme } = ctx.ui;
-	const [status, diff, staged] = await Promise.all([
+	const [status, unstaged, staged] = await Promise.all([
 		git(pi, ctx, ["status", "--short"], 5_000),
-		git(pi, ctx, ["diff", "--stat", "--no-color", "HEAD"], 15_000),
+		git(pi, ctx, ["diff", "--stat", "--no-color"], 15_000),
 		git(pi, ctx, ["diff", "--cached", "--stat", "--no-color"], 15_000),
 	]);
 	const lines: string[] = [];
@@ -198,10 +275,9 @@ async function diffPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void>
 		if (status.stdout.trim()) addBlock(lines, status.stdout, (line) => theme.fg("muted", line));
 		else lines.push(theme.fg("dim", "  clean"));
 		lines.push("", theme.fg("accent", "Unstaged"));
-		if (diff.code !== 0) {
-			// A repository without commits has no HEAD; say so instead of "none".
-			lines.push(theme.fg("warning", `  ${diff.stderr.trim().split("\n")[0] || `git diff exited with ${diff.code}`}`));
-		} else if (diff.stdout.trim()) addBlock(lines, diff.stdout, (line) => theme.fg("muted", line));
+		if (unstaged.code !== 0) {
+			lines.push(theme.fg("warning", `  ${unstaged.stderr.trim().split("\n")[0] || `git diff exited with ${unstaged.code}`}`));
+		} else if (unstaged.stdout.trim()) addBlock(lines, unstaged.stdout, (line) => theme.fg("muted", line));
 		else lines.push(theme.fg("dim", "  none"));
 		if (staged.stdout.trim()) {
 			lines.push("", theme.fg("accent", "Staged"));
@@ -248,8 +324,7 @@ async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void
 		}
 	}
 
-	const first = branch[0];
-	const startedAt = first && typeof first.timestamp === "number" ? first.timestamp : Date.now();
+	const startedAt = parseEntryTimestamp(branch[0]?.timestamp) ?? Date.now();
 	const todoDone = session.todos.filter((todo) => todo.status === "done").length;
 	const [status, diff] = await Promise.all([
 		git(pi, ctx, ["status", "--short"], 5_000),
@@ -261,7 +336,7 @@ async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void
 		theme.fg("accent", "Session"),
 		`  ${theme.fg("muted", "model")}   ${ctx.model?.id ?? "none"}`,
 		`  ${theme.fg("muted", "turns")}   ${userTurns} user · ${assistantTurns} assistant`,
-		`  ${theme.fg("muted", "time")}    ${formatDuration(Date.now() - startedAt)}`,
+		`  ${theme.fg("muted", "time")}    ${formatDuration(Math.max(0, Date.now() - startedAt))}`,
 		`  ${theme.fg("muted", "usage")}   ↑${input} ↓${output} · $${cost.toFixed(4)}`,
 		`  ${theme.fg("muted", "tasks")}   ${todoDone}/${session.todos.length} done`,
 		"",
@@ -291,63 +366,6 @@ async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void
 	await showPanel(ctx, "Recap", lines);
 }
 
-interface PatchState {
-	piVersion?: string;
-	status?: string;
-	error?: string;
-	edits?: { chunk: string; sha256: string }[];
-}
-
-/**
- * Reads what streaming-perf.mjs recorded and checks the patched chunks still hash
- * the same. The patch is optional, so a missing applier hides the row and an
- * unapplied patch is dim rather than a warning.
- */
-function patchStatus(agentDir: string): { level: "ok" | "warn" | "off" | "none"; text: string } {
-	const applier = join(agentDir, "patches", "streaming-perf.mjs");
-	if (!existsSync(applier)) return { level: "none", text: "" };
-	const statePath = join(agentDir, "patches", "state.json");
-	const rerun = `run ${applier.replace(process.env.HOME ?? "", "~")}`;
-	if (!existsSync(statePath)) return { level: "off", text: "not applied · optional" };
-	let state: PatchState;
-	try {
-		state = JSON.parse(readFileSync(statePath, "utf8")) as PatchState;
-	} catch {
-		return { level: "warn", text: `state.json unreadable · ${rerun}` };
-	}
-	if (state.status !== "applied") return { level: "warn", text: `${state.status ?? "unknown"} · ${rerun}` };
-	if (state.piVersion !== VERSION) {
-		return { level: "warn", text: `stale, applied for ${state.piVersion} · ${rerun}` };
-	}
-	const chunks = join(
-		agentDir,
-		"install",
-		"releases",
-		VERSION,
-		"node_modules",
-		"@earendil-works",
-		"pi-coding-agent",
-		"dist",
-		"bundle",
-		"chunks",
-	);
-	const changed = (state.edits ?? []).filter((edit) => {
-		try {
-			const digest = createHash("sha256")
-				.update(readFileSync(join(chunks, edit.chunk), "utf8"))
-				.digest("hex")
-				.slice(0, 16);
-			return digest !== edit.sha256;
-		} catch {
-			return true;
-		}
-	});
-	if (changed.length > 0) {
-		return { level: "warn", text: `overwritten (${changed.map((edit) => edit.chunk).join(", ")}) · ${rerun}` };
-	}
-	return { level: "ok", text: `applied for ${VERSION}` };
-}
-
 async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 	const session = readSessionState(ctx);
 	const { theme } = ctx.ui;
@@ -355,28 +373,53 @@ async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<voi
 	const tools = pi.getAllTools().map((tool) => tool.name);
 	const commands = pi.getCommands();
 	const agentDir = getAgentDir();
-	const extensionDirs = ["footer", "todos", "tool-rows", "subagent", "servers", "permissions", "ask-user", "web", "open", "image-paste", "workbench"];
-	const providers = ctx.modelRegistry.getAvailable().length;
+
+	const knownFeatures: Array<{ name: string; path: string; expectedTools?: string[] }> = [
+		{ name: "startup-panel", path: join(agentDir, "extensions", "startup-panel.ts") },
+		{ name: "footer", path: join(agentDir, "extensions", "footer", "index.ts") },
+		{ name: "tool-rows", path: join(agentDir, "extensions", "tool-rows", "index.ts") },
+		{ name: "stream-perf", path: join(agentDir, "extensions", "stream-perf", "index.ts") },
+		{ name: "todos", path: join(agentDir, "extensions", "todos", "index.ts"), expectedTools: ["todo"] },
+		{ name: "subagent", path: join(agentDir, "extensions", "subagent", "index.ts"), expectedTools: ["subagent"] },
+		{ name: "servers", path: join(agentDir, "extensions", "servers", "index.ts") },
+		{ name: "permissions", path: join(agentDir, "extensions", "permissions", "index.ts") },
+		{ name: "ask-user", path: join(agentDir, "extensions", "ask-user", "index.ts"), expectedTools: ["ask_user"] },
+		{ name: "web", path: join(agentDir, "extensions", "web", "index.ts"), expectedTools: ["web_fetch", "web_search"] },
+		{ name: "open", path: join(agentDir, "extensions", "open", "index.ts") },
+		{ name: "image-paste", path: join(agentDir, "extensions", "image-paste", "index.ts") },
+		{ name: "workbench", path: join(agentDir, "extensions", "workbench", "index.ts") },
+	];
+
+	const sharedPresent = existsSync(join(agentDir, "extensions", "shared", "session-state.ts"));
+	const installed = knownFeatures.filter((feature) => existsSync(feature.path));
+	const inactive = knownFeatures.filter((feature) => !existsSync(feature.path)).map((feature) => feature.name);
+	const expectedTools = installed.flatMap((feature) => feature.expectedTools ?? []);
+	const missingTools = expectedTools.filter((name) => !tools.includes(name));
+
+	const availableModels = ctx.modelRegistry.getAvailable();
+	const providerCount = new Set(availableModels.map((model) => model.provider)).size;
+	const promptCount = commands.filter((command) => command.source === "prompt").length;
+	const skillCount = commands.filter((command) => command.source === "skill").length;
 	const gitVersion = await pi.exec("git", ["--version"], { timeout: 5_000 });
-	const patch = patchStatus(agentDir);
-	const required = ["todo", "subagent", "web_fetch", "web_search", "ask_user"];
-	const missing = required.filter((name) => !tools.includes(name));
+
 	const mark = (ok: boolean) => (ok ? theme.fg("success", "✓") : theme.fg("warning", "!"));
+	const infoMark = theme.fg("dim", "–");
+
+	const extSummary =
+		inactive.length === 0
+			? `${installed.length}/${knownFeatures.length} active`
+			: `${installed.length}/${knownFeatures.length} active (off: ${inactive.join(", ")})`;
+
 	const lines = [
 		theme.fg("accent", `pi dev · pi ${VERSION}`),
 		"",
 		`${mark(existsSync(join(agentDir, "themes", "pi-dev.json")) && settings.theme === "pi-dev")} theme ${theme.fg("muted", String(settings.theme ?? "unset"))}`,
-		`${mark(extensionDirs.every((dir) => existsSync(join(agentDir, "extensions", dir, "index.ts"))))} extensions ${theme.fg("muted", "extensions/")}`,
-		`${mark(missing.length === 0)} tools ${theme.fg("muted", missing.length ? `missing ${missing.join(", ")}` : "todo, subagent, web, ask_user")}`,
-		`${mark(commands.filter((command) => command.source === "prompt").length > 0)} prompts ${theme.fg("muted", `${commands.filter((command) => command.source === "prompt").length} loaded`)}`,
-		`${mark(commands.filter((command) => command.source === "skill").length > 0)} skills ${theme.fg("muted", `${commands.filter((command) => command.source === "skill").length} loaded`)}`,
-		`${mark(providers > 0)} providers ${theme.fg("muted", providers > 0 ? `${providers} available` : "none — run /login")}`,
+		`${mark(sharedPresent && installed.length > 0)} extensions ${theme.fg("muted", sharedPresent ? extSummary : "shared/ missing")}`,
+		`${mark(missingTools.length === 0)} tools ${theme.fg("muted", missingTools.length ? `missing ${missingTools.join(", ")}` : expectedTools.join(", ") || "none installed")}`,
+		`${promptCount > 0 ? mark(true) : infoMark} prompts ${theme.fg(promptCount > 0 ? "muted" : "dim", `${promptCount} loaded`)}`,
+		`${skillCount > 0 ? mark(true) : infoMark} skills ${theme.fg(skillCount > 0 ? "muted" : "dim", `${skillCount} loaded`)}`,
+		`${mark(providerCount > 0)} providers ${theme.fg("muted", providerCount > 0 ? `${providerCount} provider(s) · ${availableModels.length} model(s)` : "none — run /login")}`,
 		`${mark(gitVersion.code === 0)} git ${theme.fg("muted", gitVersion.stdout.trim() || "missing")}`,
-		...(patch.level === "none"
-			? []
-			: [
-					`${patch.level === "ok" ? theme.fg("success", "✓") : patch.level === "off" ? theme.fg("dim", "–") : theme.fg("warning", "!")} patches ${theme.fg(patch.level === "off" ? "dim" : "muted", patch.text)}`,
-				]),
 		"",
 		`${theme.fg("muted", "mode")} ${session.permissionMode} · ${theme.fg("muted", "tasks")} ${session.todos.length}`,
 	];
@@ -390,22 +433,22 @@ function helpPanel(ctx: ExtensionContext): Promise<void> {
 		theme.fg("dim", "Lightweight agent workbench built from local extensions. No npm packages."),
 		"",
 		theme.fg("accent", "Workflow"),
-		`  ${theme.fg("text", "/todos")}      view or edit the task list`,
-		`  ${theme.fg("text", "/recap")}      local session summary`,
-		`  ${theme.fg("text", "/checkpoint")} snapshot tracked changes · ${theme.fg("text", "/rewind")}`,
-		`  ${theme.fg("text", "/diff")}       working-tree status and stat`,
+		`  ${theme.fg("text", "/todos")}       interactive task manager`,
+		`  ${theme.fg("text", "/recap")}       local session summary`,
+		`  ${theme.fg("text", "/checkpoint")}  snapshot tracked changes · ${theme.fg("text", "/checkpoints prune")} · ${theme.fg("text", "/rewind")}`,
+		`  ${theme.fg("text", "/diff")}        working-tree status, unstaged, and staged stats`,
 		`  ${theme.fg("text", "/permissions")} full · ask · auto · strict`,
-		`  ${theme.fg("text", "/subagents")}  subagent model · thinking · prompt`,
-		`  ${theme.fg("text", "/open")}       open a URL, HTML, image, or PDF · ${theme.fg("dim", "ctrl+alt+o")}`,
-		`  ${theme.fg("text", "/servers")}    inspect and stop project dev servers`,
-		`  ${theme.fg("text", "/doctor")}     resource and provider checks`,
+		`  ${theme.fg("text", "/subagents")}   subagent model · thinking · prompt`,
+		`  ${theme.fg("text", "/open")}        open a URL, HTML, image, or PDF · ${theme.fg("dim", "ctrl+alt+o")}`,
+		`  ${theme.fg("text", "/servers")}     inspect and stop project dev servers`,
+		`  ${theme.fg("text", "/doctor")}      resource and provider checks`,
 		"",
 		theme.fg("accent", "Agent tools"),
-		`  ${theme.fg("text", "todo")}        plan and track multi-step work`,
-		`  ${theme.fg("text", "subagent")}    isolated scout · planner · worker · reviewer`,
-		`  ${theme.fg("text", "web_search")}  DuckDuckGo with Bing fallback`,
-		`  ${theme.fg("text", "web_fetch")}   public URL to readable text`,
-		`  ${theme.fg("text", "ask_user")}    one material clarifying question`,
+		`  ${theme.fg("text", "todo")}         plan and track multi-step work`,
+		`  ${theme.fg("text", "subagent")}     isolated scout · planner · worker · reviewer`,
+		`  ${theme.fg("text", "web_search")}   DuckDuckGo with Bing fallback`,
+		`  ${theme.fg("text", "web_fetch")}    public URL to readable text`,
+		`  ${theme.fg("text", "ask_user")}     one material clarifying question`,
 		"",
 		theme.fg("accent", "Resources"),
 		`  ${theme.fg("muted", "theme")} pi-dev`,
@@ -435,8 +478,15 @@ export default function workbench(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("checkpoints", {
-		description: "List git checkpoints",
-		handler: async (_args, ctx) => checkpointPanel(pi, ctx),
+		description: "List git checkpoints, or prune old refs (/checkpoints prune [keep])",
+		handler: async (args, ctx) => {
+			const trimmed = args.trim();
+			if (trimmed === "prune" || trimmed.startsWith("prune ")) {
+				await pruneCheckpoints(pi, ctx, trimmed.slice("prune".length).trim());
+				return;
+			}
+			await checkpointPanel(pi, ctx);
+		},
 	});
 
 	pi.registerCommand("rewind", {

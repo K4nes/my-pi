@@ -1,7 +1,12 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { basename } from "node:path";
-import { readSessionState, type PermissionMode, type TodoItem } from "../shared/session-state.ts";
+import {
+	readSessionState,
+	STATE_CHANGED_EVENT,
+	type PermissionMode,
+	type TodoItem,
+} from "../shared/session-state.ts";
 import { padBetween } from "../shared/ui.ts";
 
 let refreshFooter: (() => void) | undefined;
@@ -77,12 +82,14 @@ function sessionUsage(ctx: ExtensionContext): UsageSnapshot {
 		output += usage?.output ?? 0;
 		cacheRead += usage?.cacheRead ?? 0;
 		cacheWrite += usage?.cacheWrite ?? 0;
-		// Latest turn only: hit rate measures whether this turn's prompt came from cache.
+		// Latest turn with prompt tokens: measures whether this turn's prompt hit cache.
 		const promptTokens = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
-		cacheHitRate = promptTokens > 0 ? ((usage?.cacheRead ?? 0) / promptTokens) * 100 : undefined;
+		if (promptTokens > 0) {
+			cacheHitRate = ((usage?.cacheRead ?? 0) / promptTokens) * 100;
+		}
+		// Keep the last valid speed reading across 0-output / tool-only turns.
 		const generated = usage?.output ?? 0;
 		const duration = entry.message.durationMs;
-		rate = undefined;
 		if (generated > 0 && typeof duration === "number" && duration > 0) {
 			rate = generated / (duration / 1000);
 		}
@@ -99,15 +106,26 @@ function cacheBadge(theme: Theme, usage: UsageSnapshot): string {
 	return theme.fg("muted", "cache ") + theme.fg(color, `${percent.toFixed(0)}%`);
 }
 
-function installFooter(ctx: ExtensionContext): void {
+function permissionBadge(theme: Theme, mode: PermissionMode): string {
+	if (mode === "full") return "";
+	const color = mode === "strict" ? "warning" : "accent";
+	return ` ${theme.fg(color, mode)}`;
+}
+
+function installFooter(pi: ExtensionAPI, ctx: ExtensionContext): void {
 	ctx.ui.setFooter((tui, theme, footerData) => {
 		const onBranchChange = footerData.onBranchChange(() => tui.requestRender());
+		const onStateChange = pi.events.on(STATE_CHANGED_EVENT, () => {
+			badges = undefined;
+			tui.requestRender();
+		});
 		const refresh = () => tui.requestRender();
 		refreshFooter = refresh;
 
 		return {
 			dispose() {
 				onBranchChange();
+				onStateChange();
 				if (refreshFooter === refresh) refreshFooter = undefined;
 			},
 			invalidate() {},
@@ -119,10 +137,7 @@ function installFooter(ctx: ExtensionContext): void {
 				const usage = sessionUsage(ctx);
 				const current = sessionBadges(ctx);
 
-				let leftTopBadges = "";
-				if (current.permissionMode === "strict" || current.permissionMode === "auto") {
-					leftTopBadges += ` ${theme.fg(current.permissionMode === "strict" ? "warning" : "accent", current.permissionMode)}`;
-				}
+				let leftTopBadges = permissionBadge(theme, current.permissionMode);
 				const todoDone = current.todos.filter((todo) => todo.status === "done").length;
 				if (current.todos.length > 0) {
 					const color = todoDone === current.todos.length ? "success" : "muted";
@@ -171,13 +186,20 @@ function installFooter(ctx: ExtensionContext): void {
 
 export default function footer(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
-		if (ctx.mode !== "tui") return;
 		badges = undefined;
-		installFooter(ctx);
+		usageCache = undefined;
+		if (ctx.mode !== "tui") return;
+		installFooter(pi, ctx);
 	});
 
 	pi.on("session_tree", async () => {
 		badges = undefined;
+		usageCache = undefined;
+		refreshFooter?.();
+	});
+
+	pi.on("turn_end", async () => {
+		usageCache = undefined;
 		refreshFooter?.();
 	});
 

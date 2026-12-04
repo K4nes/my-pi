@@ -3,13 +3,11 @@ import {
 	SkillInvocationMessageComponent,
 	ToolExecutionComponent,
 	keyText,
-	type Theme,
 	type ParsedSkillBlock,
 } from "@earendil-works/pi-coding-agent";
 import {
-	Container,
+	type Component,
 	MouseRegion,
-	Text,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	stripTerminalSequences,
@@ -24,12 +22,13 @@ import {
 	decoratedDetail,
 	detailExpanded,
 	DETAIL_INDENT,
-	toolDetailExpanded,
 	oneLine,
 	reasoningLines,
 	rendererRow,
+	resolveToolExpanded,
 	toggleAssistantDetail,
 	toggleToolDetail,
+	toolDetailOverride,
 	toolInternals,
 } from "./render.ts";
 
@@ -37,13 +36,10 @@ import {
  * The fragile half of tool rows: three prototype patches Pi does not expose.
  *
  * Every patch reads private fields, so a Pi update can move them. The rules here:
- * probe before patching, name the Pi versions this was checked against, fall back
- * to the untouched component on a throw, and say so once instead of failing
- * silently. Delete this file and the rows still draw; only the patches go away.
+ * probe every required prototype method before patching, fall back to the
+ * untouched component on a throw, and say so once instead of failing silently.
+ * Delete this file and the rows still draw; only the patches go away.
  */
-
-/** Pi versions this file was checked against. Others install with a warning. */
-export const VALIDATED_VERSIONS = new Set(["1.7.0"]);
 
 const PATCH_SLOT = "__piDevToolRunsPatches";
 
@@ -65,14 +61,18 @@ export function probe(): PatchProblem[] {
 	};
 	need("AssistantMessageComponent.render", AssistantMessageComponent?.prototype?.render);
 	need("AssistantMessageComponent.handleMouse", AssistantMessageComponent?.prototype?.handleMouse);
+	need("AssistantMessageComponent.setHideThinkingBlock", AssistantMessageComponent?.prototype?.setHideThinkingBlock);
 	need("ToolExecutionComponent.render", ToolExecutionComponent?.prototype?.render);
 	need("ToolExecutionComponent.handleMouse", ToolExecutionComponent?.prototype?.handleMouse);
+	need("ToolExecutionComponent.setExpanded", ToolExecutionComponent?.prototype?.setExpanded);
 	need("SkillInvocationMessageComponent.updateDisplay", SkillInvocationMessageComponent?.prototype?.updateDisplay);
+	need("SkillInvocationMessageComponent.setExpanded", SkillInvocationMessageComponent?.prototype?.setExpanded);
 	return problems;
 }
 
 let reportFallback: ((message: string) => void) | undefined;
 let fallbackReported = false;
+let togglingSingleTool = false;
 
 function report(where: string, error: unknown): void {
 	if (fallbackReported || !reportFallback) return;
@@ -80,6 +80,36 @@ function report(where: string, error: unknown): void {
 	const detail = error instanceof Error ? error.message : String(error);
 	// Renders cannot call notify directly, so defer to the next tick.
 	setTimeout(() => reportFallback?.(`${where}: ${detail}`), 0);
+}
+
+/** Width-aware compact skill row that avoids hardcoding terminal width. */
+class CompactSkillRow implements Component {
+	private readonly block: ParsedSkillBlock;
+
+	constructor(block: ParsedSkillBlock) {
+		this.block = block;
+	}
+
+	invalidate(): void {}
+
+	render(width: number): readonly string[] {
+		const theme = activeTheme();
+		const chars = this.block.content?.length ?? 0;
+		const size = chars >= 1_000 ? `${(chars / 1_000).toFixed(1)}k chars` : `${chars} chars`;
+		const args = this.block.userMessage?.trim();
+		const name = stripTerminalSequences(this.block.name);
+		const summary = args ? stripTerminalSequences(oneLine(args, 40)) : "";
+		const plainMeta = [summary, size, `${keyText("app.tools.expand")} expand`]
+			.filter((part) => part.length > 0)
+			.join(" · ");
+		const headWidth = visibleWidth(`◆ skill ${name} · `);
+		const room = Math.max(8, width - headWidth);
+		const meta = stripTerminalSequences(truncateToWidth(plainMeta, room, "…"));
+		const label = theme ? theme.fg("customMessageLabel", theme.bold("◆ skill")) : "◆ skill";
+		const shownName = theme ? theme.fg("customMessageLabel", name) : name;
+		const line = `${label} ${shownName}${theme ? theme.fg("dim", ` · ${meta}`) : ` · ${meta}`}`;
+		return [truncateToWidth(line, Math.max(1, width), "…")];
+	}
 }
 
 /** Installs the patches and returns a restore function. */
@@ -96,6 +126,7 @@ export function install(options: PatchOptions): () => void {
 	const toolProto = ToolExecutionComponent.prototype as unknown as {
 		render(this: ToolExecutionComponent, width: number): readonly string[];
 		handleMouse(this: ToolExecutionComponent, event: TuiMouseEvent): TuiMouseEventResult | undefined;
+		setExpanded(this: ToolExecutionComponent, expanded: boolean): void;
 	};
 	const skillProto = SkillInvocationMessageComponent.prototype as unknown as {
 		updateDisplay(this: SkillInvocationMessageComponent & { expanded: boolean; skillBlock: ParsedSkillBlock }): void;
@@ -106,33 +137,15 @@ export function install(options: PatchOptions): () => void {
 	const originalAssistantHandleMouse = assistantProto.handleMouse;
 	const originalToolRender = toolProto.render;
 	const originalToolHandleMouse = toolProto.handleMouse;
+	const originalToolSetExpanded = toolProto.setExpanded;
 
 	const compactSkillDisplay = function (
 		this: SkillInvocationMessageComponent & { expanded: boolean; skillBlock: ParsedSkillBlock },
 	): void {
 		if (this.expanded) return originalSkillUpdate.call(this);
-		const theme = activeTheme();
-		const block = this.skillBlock;
-		const chars = block.content?.length ?? 0;
-		const size = chars >= 1_000 ? `${(chars / 1_000).toFixed(1)}k chars` : `${chars} chars`;
-		const args = block.userMessage?.trim();
-		// Truncation inserts reset codes. Cut and strip while plain: a reset inside the
-		// line clears the row background for everything after it.
-		const name = stripTerminalSequences(block.name);
-		const summary = args ? stripTerminalSequences(oneLine(args, 40)) : "";
-		const plainMeta = [summary, size, `${keyText("app.tools.expand")} expand`]
-			.filter((part) => part.length > 0)
-			.join(" · ");
-		const room = Math.max(8, 120 - visibleWidth(`◆ skill ${name} · `));
-		const meta = stripTerminalSequences(truncateToWidth(plainMeta, room, "…"));
-		const label = theme ? theme.fg("customMessageLabel", theme.bold("◆ skill")) : "◆ skill";
-		const shownName = theme ? theme.fg("customMessageLabel", name) : name;
-		const line = `${label} ${shownName}${theme ? theme.fg("dim", ` · ${meta}`) : ` · ${meta}`}`;
 		this.clear();
-		const content = new Container();
-		content.addChild(new Text(line, 0, 0));
 		this.addChild(
-			new MouseRegion(content, (event) => {
+			new MouseRegion(new CompactSkillRow(this.skillBlock), (event) => {
 				if (event.type !== "click" || event.button !== "left") return undefined;
 				this.setExpanded(!this.expanded);
 				return { handled: true };
@@ -204,7 +217,8 @@ export function install(options: PatchOptions): () => void {
 	const compactToolRender = function (this: ToolExecutionComponent, width: number): readonly string[] {
 		const tool = toolInternals(this);
 		const row = rendererRow(tool);
-		if (toolDetailExpanded.get(tool.toolCallId) === true) {
+		const expanded = resolveToolExpanded(tool.toolCallId, tool.expanded);
+		if (expanded) {
 			const header = row ? [...compactToolLines(row, width, tool.outputPad)] : [];
 			if (header.length > 0) header[0] = header[0].replace("▸", "▾");
 			const content = originalToolRender.call(this, Math.max(1, width - DETAIL_INDENT));
@@ -219,12 +233,47 @@ export function install(options: PatchOptions): () => void {
 		this: ToolExecutionComponent,
 		event: TuiMouseEvent,
 	): TuiMouseEventResult | undefined {
-		if (event.type !== "click" || event.button !== "left") return undefined;
 		const tool = toolInternals(this);
-		const expanded = toggleToolDetail(tool.toolCallId);
-		tool.setExpanded(expanded);
+		const expanded = resolveToolExpanded(tool.toolCallId, tool.expanded);
+		const leftClick = event.type === "click" && event.button === "left";
+
+		// When expanded, only clicking the header row (y === 0) collapses the tool;
+		// events inside the output box are forwarded to the inner component, and clicks
+		// on the decorative frame borders are ignored.
+		if (expanded && event.y > 0) {
+			const headerRows = rendererRow(tool) ? 1 : 0;
+			const innerTop = headerRows + 1;
+			const innerBottom = event.height - 1;
+			if (event.y < innerTop || event.y >= innerBottom) return undefined;
+			return originalToolHandleMouse.call(this, {
+				...event,
+				x: Math.max(0, event.x - DETAIL_INDENT),
+				y: event.y - innerTop,
+				width: Math.max(0, event.width - DETAIL_INDENT),
+				height: Math.max(0, innerBottom - innerTop),
+			});
+		}
+
+		if (!leftClick) return undefined;
+		const next = toggleToolDetail(tool.toolCallId, expanded);
+		togglingSingleTool = true;
+		try {
+			originalToolSetExpanded.call(this, next);
+		} finally {
+			togglingSingleTool = false;
+		}
 		tool.ui.requestRender();
 		return { handled: true };
+	};
+
+	// Global ctrl+o calls setExpanded on every tool component. Clear per-row click
+	// overrides so ctrl+o expands/collapses every row cleanly in unison.
+	toolProto.setExpanded = function (this: ToolExecutionComponent, expanded: boolean) {
+		if (!togglingSingleTool) {
+			const tool = toolInternals(this);
+			toolDetailOverride.delete(tool.toolCallId);
+		}
+		return originalToolSetExpanded.call(this, expanded);
 	};
 
 	assistantProto.render = function (this: AssistantMessageComponent, width: number) {
@@ -269,6 +318,7 @@ export function install(options: PatchOptions): () => void {
 		assistantProto.handleMouse = originalAssistantHandleMouse;
 		toolProto.render = originalToolRender;
 		toolProto.handleMouse = originalToolHandleMouse;
+		toolProto.setExpanded = originalToolSetExpanded;
 		reportFallback = undefined;
 	};
 

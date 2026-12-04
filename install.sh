@@ -5,6 +5,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 agent_dir=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
+install_root=${PI_INSTALL_ROOT:-$agent_dir/install}
 settings=$agent_dir/settings.json
 
 if [ ! -d "$agent_dir" ]; then
@@ -16,7 +17,7 @@ fi
 mkdir -p "$agent_dir/extensions" "$agent_dir/themes"
 
 # Folder per feature. shared/ is not an extension: the others import it.
-extensions="ask-user footer image-paste open permissions servers subagent todos tool-rows web workbench shared"
+extensions="ask-user footer image-paste open permissions servers stream-perf subagent todos tool-rows web workbench shared"
 
 rm -rf "$agent_dir/extensions/pi-dev"
 for name in $extensions; do
@@ -27,11 +28,15 @@ cp "$root/extensions/startup-panel.ts" "$agent_dir/extensions/startup-panel.ts"
 cp "$root/themes/pi-dev.json" "$agent_dir/themes/pi-dev.json"
 echo "copied $extensions and the theme to $agent_dir"
 
-# The streaming patch is data plus an applier. state.json is left alone: it records
-# what the last run did, and install.sh must not claim a patch it did not apply.
-mkdir -p "$agent_dir/patches"
-cp "$root"/patches/manifest.json "$root"/patches/streaming-perf.mjs "$root"/patches/README.md "$agent_dir/patches/"
-echo "copied the optional streaming patch to $agent_dir/patches (not applied)"
+# Migrate away from the deprecated disk bundle patcher (replaced by stream-perf/).
+for backup in "$install_root"/releases/*/node_modules/@earendil-works/pi-coding-agent/dist/bundle/chunks/*.pre-stream-perf; do
+	[ -e "$backup" ] || continue
+	mv "$backup" "${backup%.pre-stream-perf}"
+done
+if [ -d "$agent_dir/patches" ]; then
+	rm -rf "$agent_dir/patches"
+	echo "removed deprecated $agent_dir/patches (replaced by extensions/stream-perf/)"
+fi
 
 if command -v node >/dev/null 2>&1; then
 	AGENT_SETTINGS=$settings node -e '
@@ -60,8 +65,3 @@ fi
 
 echo
 echo "Done. Start Pi again, then run /doctor."
-echo
-echo "Optional: the streaming patch is copied but not applied. It edits Pi's"
-echo "own bundle and must be reapplied after every pi update. Read"
-echo "$agent_dir/patches/README.md, then run:"
-echo "  node $agent_dir/patches/streaming-perf.mjs"

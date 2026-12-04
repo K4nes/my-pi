@@ -1,0 +1,213 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { FilterList, MenuPanel, type MenuItem } from "../shared/menu.ts";
+import {
+	AGENT_NAMES,
+	type AgentConfig,
+	type AgentConfigs,
+	type AgentName,
+	loadConfigs,
+	saveConfigs,
+	THINKING_LEVELS,
+} from "./config.ts";
+
+const PINNED_CHOICES = new Set(["Inherit from parent", "Custom model…", "Back"]);
+
+function modelChoices(ctx: ExtensionContext): string[] {
+	const available =
+		ctx.scopedModels.length > 0
+			? ctx.scopedModels.map((entry) => entry.model)
+			: ctx.modelRegistry.getAvailable();
+	const models = available.length > 0 ? available : ctx.modelRegistry.getAll();
+	return [...new Set(models.map((model) => `${model.provider}/${model.id}`))].sort();
+}
+
+function setAgentConfig(configs: AgentConfigs, agent: AgentName, next: AgentConfig, ctx: ExtensionContext): void {
+	if (!next.model && !next.thinking && !next.prompt) delete configs[agent];
+	else configs[agent] = next;
+	if (saveConfigs(configs, ctx)) ctx.ui.notify(`Saved ${agent} subagent settings.`, "info");
+}
+
+async function chooseModel(configs: AgentConfigs, agent: AgentName, ctx: ExtensionContext): Promise<void> {
+	const config = configs[agent] ?? {};
+	const choices = ["Inherit from parent", ...modelChoices(ctx)];
+	if (config.model && !choices.includes(config.model)) choices.push(config.model);
+	choices.push("Custom model…", "Back");
+	const choice = await ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) =>
+		new FilterList(
+			tui,
+			theme,
+			{
+				title: `Model for ${agent}`,
+				items: choices,
+				pinned: PINNED_CHOICES,
+				emptyText: "no model matches — keep typing, ctrl+u clears, esc cancels",
+			},
+			done,
+		),
+	);
+	if (!choice || choice === "Back") return;
+	if (choice === "Inherit from parent") {
+		const next = { ...config };
+		delete next.model;
+		setAgentConfig(configs, agent, next, ctx);
+		return;
+	}
+	if (choice === "Custom model…") {
+		const input = await ctx.ui.input(`Custom model for ${agent}`, "provider/model");
+		if (input === undefined) return;
+		const next = { ...config };
+		const model = input.trim();
+		if (model) next.model = model;
+		else delete next.model;
+		setAgentConfig(configs, agent, next, ctx);
+		return;
+	}
+	setAgentConfig(configs, agent, { ...config, model: choice }, ctx);
+}
+
+async function chooseThinking(configs: AgentConfigs, agent: AgentName, ctx: ExtensionContext): Promise<void> {
+	const config = configs[agent] ?? {};
+	const choice = await ctx.ui.select(`Thinking for ${agent}`, [
+		"Inherit from parent",
+		...THINKING_LEVELS,
+		"Back",
+	]);
+	if (!choice || choice === "Back") return;
+	const next = { ...config };
+	if (choice === "Inherit from parent") delete next.thinking;
+	else next.thinking = choice;
+	setAgentConfig(configs, agent, next, ctx);
+}
+
+async function choosePrompt(configs: AgentConfigs, agent: AgentName, ctx: ExtensionContext): Promise<void> {
+	const config = configs[agent] ?? {};
+	const text = await ctx.ui.editor(`Extra system prompt for ${agent}`, config.prompt ?? "");
+	if (text === undefined) return;
+	const next = { ...config };
+	if (text.trim()) next.prompt = text;
+	else delete next.prompt;
+	setAgentConfig(configs, agent, next, ctx);
+}
+
+async function showMainPanel(configs: AgentConfigs, ctx: ExtensionContext): Promise<string | undefined> {
+	return ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
+		const items: MenuItem[] = AGENT_NAMES.map((agent) => {
+			const config = configs[agent];
+			const configured = Boolean(config?.model || config?.thinking || config?.prompt);
+			const marker = theme.fg(configured ? "accent" : "dim", configured ? "◆" : "◇");
+			const name = theme.fg(configured ? "accent" : "muted", agent);
+			const model = theme.fg(config?.model ? "text" : "dim", config?.model ?? "inherit");
+			const thinking = theme.fg(config?.thinking ? "text" : "dim", config?.thinking ?? "inherit");
+			const prompt = config?.prompt?.trim() ? `${config.prompt.trim().length} chars` : "default";
+			return {
+				value: `agent:${agent}`,
+				cells: [
+					`${marker} ${name}`,
+					model,
+					thinking,
+					theme.fg(config?.prompt?.trim() ? "accent" : "dim", prompt),
+				],
+			};
+		});
+		return new MenuPanel(
+			tui,
+			theme,
+			{
+				title: "Subagent settings",
+				subtitle: "Settings: ~/.pi/agent/pi-dev-subagents.json",
+				headers: ["Agent", "Model", "Thinking", "Prompt"].map((header) => theme.fg("dim", header)),
+				widths: [10, 0, 9, 8],
+				items,
+				actions: [
+					{ value: "resetAll", label: theme.fg("warning", "↺ Reset all settings") },
+					{ value: "done", label: theme.fg("success", "✓ Done") },
+				],
+			},
+			done,
+		);
+	});
+}
+
+async function showAgentPanel(
+	configs: AgentConfigs,
+	agent: AgentName,
+	ctx: ExtensionContext,
+): Promise<string | undefined> {
+	return ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
+		const config = configs[agent] ?? {};
+		const parentModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no parent model";
+		const prompt = config.prompt?.trim() ? `${config.prompt.trim().length} chars` : "none";
+		const items: MenuItem[] = [
+			{
+				value: "model",
+				cells: [theme.fg("text", "Model"), theme.fg(config.model ? "accent" : "dim", config.model ?? "inherit")],
+			},
+			{
+				value: "thinking",
+				cells: [
+					theme.fg("text", "Thinking"),
+					theme.fg(config.thinking ? "accent" : "dim", config.thinking ?? "inherit"),
+				],
+			},
+			{
+				value: "prompt",
+				cells: [
+					theme.fg("text", "Extra prompt"),
+					theme.fg(config.prompt?.trim() ? "accent" : "dim", prompt),
+				],
+			},
+		];
+		return new MenuPanel(
+			tui,
+			theme,
+			{
+				title: `${agent} settings`,
+				subtitle: `Parent: ${parentModel} · thinking ${ctx.thinkingLevel ?? "default"}`,
+				headers: ["Setting", "Value"].map((header) => theme.fg("dim", header)),
+				widths: [12, 0],
+				items,
+				actions: [
+					{ value: "resetAgent", label: theme.fg("warning", `↺ Reset ${agent}`) },
+					{ value: "back", label: theme.fg("muted", "← Back") },
+				],
+			},
+			done,
+		);
+	});
+}
+
+async function configureAgent(configs: AgentConfigs, agent: AgentName, ctx: ExtensionContext): Promise<void> {
+	while (true) {
+		const choice = await showAgentPanel(configs, agent, ctx);
+		if (!choice || choice === "back") return;
+		if (choice === "model") await chooseModel(configs, agent, ctx);
+		else if (choice === "thinking") await chooseThinking(configs, agent, ctx);
+		else if (choice === "prompt") await choosePrompt(configs, agent, ctx);
+		else if (choice === "resetAgent") {
+			delete configs[agent];
+			if (saveConfigs(configs, ctx)) ctx.ui.notify(`Reset ${agent} settings.`, "info");
+		}
+	}
+}
+
+export async function configureSubagents(ctx: ExtensionContext): Promise<void> {
+	let configs = loadConfigs();
+	while (true) {
+		const choice = await showMainPanel(configs, ctx);
+		if (!choice || choice === "done") return;
+		if (choice === "resetAll") {
+			const ok = await ctx.ui.confirm(
+				"Reset subagent settings?",
+				"Remove every per-agent model, thinking, and prompt override?",
+			);
+			if (!ok) continue;
+			configs = {};
+			if (saveConfigs(configs, ctx)) ctx.ui.notify("Reset all subagent settings.", "info");
+			continue;
+		}
+		if (choice.startsWith("agent:")) {
+			const agent = choice.slice("agent:".length) as AgentName;
+			if (AGENT_NAMES.includes(agent)) await configureAgent(configs, agent, ctx);
+		}
+	}
+}

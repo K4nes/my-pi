@@ -12,7 +12,8 @@ const IMAGE_MIME: Record<string, string> = {
 	".gif": "image/gif",
 };
 
-const TEMP_IMAGE_PATH = /(\/[^\s]*?pi-clipboard-[A-Za-z0-9-]+\.(?:png|jpe?g|webp|gif))/gi;
+// Matches both Unix (/tmp/pi-clipboard-...) and Windows (C:\...\pi-clipboard-...) temp paths.
+const TEMP_IMAGE_PATH = /((?:[A-Za-z]:[\\/]|\/)[^\s]*?pi-clipboard-[A-Za-z0-9-]+\.(?:png|jpe?g|webp|gif))/gi;
 
 interface PastedImage {
 	path: string;
@@ -106,6 +107,7 @@ function transformInput(
 ): { text: string; images: ImageContent[]; changed: boolean } {
 	let changed = false;
 	const attachedPaths = new Set<string>();
+	const skippedPaths = new Set<string>();
 	const imagesOut = [...images];
 
 	const attach = (path: string): boolean => {
@@ -118,22 +120,22 @@ function transformInput(
 		return true;
 	};
 
-	for (const [token, image] of pastedImages) {
+	for (const [token, image] of [...pastedImages.entries()]) {
 		if (!text.includes(token)) continue;
+		pastedImages.delete(token);
 		if (attach(image.path)) {
-			pastedImages.delete(token);
 			changed = true;
 		} else {
+			skippedPaths.add(image.path);
 			text = text.replaceAll(token, image.path);
 			changed = true;
 		}
 	}
 
 	text = text.replace(TEMP_IMAGE_PATH, (match, path: string) => {
-		if (!attach(path)) return match;
+		if (skippedPaths.has(path) || !attach(path)) return match;
 		changed = true;
 		const token = `[image #${nextImageId++}]`;
-		pastedImages.set(token, { path });
 		return match.replace(path, token);
 	});
 

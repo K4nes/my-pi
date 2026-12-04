@@ -5,7 +5,7 @@ import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-interface OpenTarget {
+export interface OpenTarget {
 	kind: "url" | "file";
 	target: string;
 	display: string;
@@ -13,10 +13,36 @@ interface OpenTarget {
 
 const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/gi;
 const FILE_PATTERN =
-	/(?:^|[\s"'`(])((?:~\/|\/|\.{1,2}\/|[A-Za-z0-9_.-]+\/)[^\s<>"'`]*?\.(?:html?|xhtml|png|jpe?g|gif|webp|svg|pdf))(?=$|[\s.,;:!?)\]])/gim;
+	/(?:^|[\s"'`(])((?:~\/|\/|\.{1,2}\/|[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-][^\s<>"'`]*?\.(?:html?|xhtml|png|jpe?g|gif|webp|svg|pdf))(?=$|[\s.,;:!?)\]])/gim;
 
-function stripUrlPunctuation(value: string): string {
-	return value.replace(/[.,;:!?]+$/, "").replace(/[)\]}>'"]+$/, "");
+/** Trim trailing sentence punctuation while preserving balanced parentheses in URLs (e.g. Wikipedia). */
+export function stripUrlPunctuation(value: string): string {
+	let out = value;
+	while (out.length > 0) {
+		const last = out[out.length - 1];
+		if (/[.,;:!?'"}>]/.test(last)) {
+			out = out.slice(0, -1);
+			continue;
+		}
+		if (last === ")") {
+			const opens = (out.match(/\(/g) ?? []).length;
+			const closes = (out.match(/\)/g) ?? []).length;
+			if (closes > opens) {
+				out = out.slice(0, -1);
+				continue;
+			}
+		}
+		if (last === "]") {
+			const opens = (out.match(/\[/g) ?? []).length;
+			const closes = (out.match(/\]/g) ?? []).length;
+			if (closes > opens) {
+				out = out.slice(0, -1);
+				continue;
+			}
+		}
+		break;
+	}
+	return out;
 }
 
 function expandHome(value: string): string {
@@ -26,7 +52,8 @@ function expandHome(value: string): string {
 }
 
 function existingFile(value: string, cwd: string): string | null {
-	const path = isAbsolute(expandHome(value)) ? expandHome(value) : resolve(cwd, expandHome(value));
+	const expanded = expandHome(value);
+	const path = isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
 	try {
 		statSync(path);
 		return path;
@@ -35,7 +62,7 @@ function existingFile(value: string, cwd: string): string | null {
 	}
 }
 
-function resolveTarget(raw: string, cwd: string): OpenTarget | null {
+export function resolveTarget(raw: string, cwd: string): OpenTarget | null {
 	let value = raw.trim();
 	if (!value) return null;
 	const markdownLink = /^\[[^\]]*\]\(([^)]+)\)$/.exec(value);
@@ -68,15 +95,20 @@ function resolveTarget(raw: string, cwd: string): OpenTarget | null {
 		const path = existingFile(value, cwd);
 		if (path) return { kind: "file", target: path, display: path };
 	}
-	if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
+
+	// Check host:port shorthands BEFORE rejecting unknown URI schemes, because
+	// `localhost:3000` and `example.com:8080` match `[a-z][a-z0-9+.-]*:`.
+	const isLocalhost = /^localhost(?::\d+)?(?:[/?#].*)?$/i.test(value);
+	const isBareDomain = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?::\d+)?(?:[/?#].*)?$/i.test(value);
+	if (!isLocalhost && !isBareDomain && /^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
 
 	const path = existingFile(value, cwd);
 	if (path) return { kind: "file", target: path, display: path };
 
 	if (/\.(?:html?|xhtml|png|jpe?g|gif|webp|svg|pdf)$/i.test(value)) return null;
 	if (/^www\./i.test(value)) value = `https://${value}`;
-	else if (/^localhost(?::\d+)?(?:[/?#]|$)/i.test(value)) value = `http://${value}`;
-	else if (/^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:[/?#].*)?$/i.test(value)) value = `https://${value}`;
+	else if (isLocalhost) value = `http://${value}`;
+	else if (isBareDomain) value = `https://${value}`;
 	try {
 		const url = new URL(value);
 		if (url.protocol === "http:" || url.protocol === "https:") {
@@ -105,7 +137,7 @@ function messageText(message: unknown): string {
 function collectTargets(ctx: ExtensionContext): OpenTarget[] {
 	const targets: OpenTarget[] = [];
 	const seen = new Set<string>();
-	const entries = ctx.sessionManager.getEntries();
+	const entries = ctx.sessionManager.getBranch();
 	for (const entry of [...entries].reverse()) {
 		if (!entry || typeof entry !== "object") continue;
 		const record = entry as { type?: unknown; message?: unknown; content?: unknown };
@@ -169,14 +201,18 @@ function launcher(target: OpenTarget): { command: string; args: string[] } {
 
 async function openExternal(target: OpenTarget): Promise<void> {
 	const { command, args } = launcher(target);
-	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	const child = spawn(command, args, { stdio: "ignore", detached: true, cwd: "/" });
+	const { promise, resolve: done, reject } = Promise.withResolvers<void>();
+	const child = spawn(command, args, {
+		stdio: "ignore",
+		detached: true,
+		cwd: process.platform === "win32" ? process.cwd() : "/",
+	});
 	let timer: NodeJS.Timeout | undefined;
 	const settle = (error?: Error) => {
 		if (timer) clearTimeout(timer);
 		child.unref();
 		if (error) reject(error);
-		else resolve();
+		else done();
 	};
 	// Some launchers stay attached to the app they start; report a failure fast, then stop waiting.
 	timer = setTimeout(() => settle(), 3_000);

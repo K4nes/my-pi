@@ -28,6 +28,7 @@ folders import it.
 | --- | --- | --- | --- |
 | `footer/` | — | — | Replaces the footer and the window title. |
 | `tool-rows/` | — | — | One line per tool call. Two files draw, one file patches. |
+| `stream-perf/` | — | — | Runtime incremental streaming highlight, LRU wrap cache, and optional repaint throttle. |
 | `todos/` | `/todos` | `todo` | List above the editor; todo watchdog. |
 | `subagent/` | `/subagents` | `subagent` | Runs a second Pi process. |
 | `servers/` | `/servers` | — | Tracks dev servers on `tool_call` and `agent_settled`. |
@@ -40,9 +41,11 @@ folders import it.
 | `startup-panel.ts` | — | — | One file, not a folder. |
 
 `shared/` is not an extension. It holds `session-state.ts` (types and branch
-readers), `ui.ts` (panels and text helpers), `menu.ts` (the menu panel used by
-`subagent/` and `servers/`), and `shell-utils.ts`. Do not add `index.ts` or a
-`package.json` to `shared/` — Pi would then load it as an extension.
+readers), `todo-reducer.ts` (shared pure todo state machine), `ui.ts` (boxed
+scrollable panels and text helpers), `menu.ts` (`MenuPanel` and `FilterList`
+used by `subagent/`, `servers/`, `todos/`, and `permissions/`), and
+`shell-utils.ts`. Do not add `index.ts` or a `package.json` to `shared/` — Pi
+would then load it as an extension.
 
 ## How the folders share state
 
@@ -82,11 +85,11 @@ when the branch moved.
 | Command | Folder | What it does |
 | --- | --- | --- |
 | `/pi-dev` | `workbench/` | Shows every command and shortcut. |
-| `/todos [list\|add\|start\|done\|remove\|clear]` | `todos/` | Shows or changes the task list. |
+| `/todos [list\|add\|start\|done\|update\|remove\|clear]` | `todos/` | Interactive task manager or quick task updates. |
 | `/subagents` | `subagent/` | Chooses the model (type to filter) and the effort for each subagent. |
 | `/permissions [full\|ask\|auto\|strict\|reset]` | `permissions/` | Changes the command guard. |
 | `/checkpoint [label]` | `workbench/` | Saves a snapshot of tracked files. |
-| `/checkpoints` | `workbench/` | Lists the snapshots. |
+| `/checkpoints [prune [keep]]` | `workbench/` | Lists snapshots or prunes older refs. |
 | `/rewind [n]` | `workbench/` | Saves your current work, then applies a snapshot. |
 | `/undo` | `workbench/` | Applies the newest snapshot. |
 | `/diff` | `workbench/` | Shows git status and a diff summary. |
@@ -108,8 +111,8 @@ Each tool call takes one line:
   ▸ ✓ edit       src/app.ts · 8ms
 ```
 
-- A click opens the full output under that line.
-- A second click closes it.
+- A click on the row header opens or closes the full output under that line (clicking inside output never collapses it).
+- `ctrl+o` expands or collapses every row cleanly in unison.
 - Text that answers a question stays readable when the same message calls a
   tool. Only a thinking-only step collapses into a row.
 - A long command is cut with `…`. The row never wraps.
@@ -133,11 +136,11 @@ read a `SKILL.md` file. The row shows the skill name, not the file path.
 | `render.ts` | Row geometry, summaries, expanded detail. No Pi classes. |
 | `compact-thinking.ts` | Three prototype patches, plus `probe()` and `install()`/restore. |
 
-`compact-thinking.ts` probes the methods it needs and names the Pi versions it
-was checked against. On an unvalidated version it still installs and says so
-once. Delete that one file and rows keep drawing; only click-to-collapse goes
-away and Pi's own `ctrl+o` takes over. This is the first folder to remove if a
-Pi upgrade changes how a message renders.
+`compact-thinking.ts` probes every prototype method it needs at startup and
+falls back automatically with a one-time warning if a future Pi release moves or
+removes one. Delete that one file and rows keep drawing; only click-to-collapse
+goes away and Pi's own `ctrl+o` takes over. This is the first folder to remove
+if a Pi upgrade changes how a message renders.
 
 ## Tasks
 
@@ -160,9 +163,9 @@ would fill your chat with a lot of text.
 | `reviewer` | read only | Reads a diff and reports defects. |
 
 - `scout`, `planner`, and `reviewer` cannot change files.
-- Two or more `worker` tasks run one after the other, so they do not fight
-  over files.
-- You can send one task, or up to four tasks at the same time.
+- Up to four read-only tasks run in parallel; any batch containing a `worker`
+  runs sequentially so readers never observe half-written files.
+- Prompts are piped over `stdin` and progress streams live as tools run.
 - A subagent cannot see this chat. Give it all the paths and details it needs.
 - A planner returns the plan in its reply. Give that text to a `worker` to
   carry it out, or ask the agent to save it as a file such as `plan.md`.
@@ -181,6 +184,7 @@ again. Nothing else breaks:
 - Removing `footer/` restores Pi's own footer.
 - Removing `tool-rows/` restores Pi's own tool boxes.
 - Removing `tool-rows/compact-thinking.ts` keeps the rows, drops the patches.
+- Removing `stream-perf/` restores Pi's untouched Markdown streaming render loop.
 - Removing `image-paste/` restores Pi's own editor.
 - Removing `todos/` leaves the footer without task badges.
 - Removing `workbench/` removes the git commands and `/doctor`.

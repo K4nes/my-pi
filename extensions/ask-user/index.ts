@@ -5,11 +5,10 @@ import {
 	type Component,
 	type TUI,
 	type TuiMouseEvent,
-	truncateToWidth,
-	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { frameTitle, padVisible } from "../shared/ui.ts";
 
 const AskParams = Type.Object({
 	question: Type.String({ description: "A single, concrete question for the user" }),
@@ -30,17 +29,18 @@ const OTHER = "Other…";
 interface OptionView {
 	label: string;
 	description: string;
+	isOther: boolean;
 }
 
 /** An option's first line is the choice; the remaining lines describe it. */
-function optionView(raw: string): OptionView {
+function optionView(raw: string, isOther = false): OptionView {
 	const lines = stripTerminalSequences(raw).split(/\r?\n/);
 	const label = (lines.shift() ?? "").trim();
 	const description = lines
 		.map((line) => line.trim())
 		.filter((line) => line.length > 0)
 		.join(" ");
-	return { label, description };
+	return { label, description, isOther };
 }
 
 function wrapPlain(text: string, width: number): string[] {
@@ -49,40 +49,51 @@ function wrapPlain(text: string, width: number): string[] {
 }
 
 class QuestionPanel implements Component {
+	readonly capturesViewportInput = true;
 	private selected = 0;
 	private cacheWidth: number | undefined;
 	private cacheSelected: number | undefined;
+	private cacheRows: number | undefined;
 	private cacheLines: readonly string[] | undefined;
 	private rows: Array<{ y: number; index: number }> = [];
+	private panelLeft = 0;
+	private panelRight = 0;
 	private readonly options: OptionView[];
 	private readonly tui: TUI;
 	private readonly theme: Theme;
 	private readonly question: string;
-	private readonly done: (value: string | undefined) => void;
+	private readonly done: (value: OptionView | undefined) => void;
 
 	constructor(
 		tui: TUI,
 		theme: Theme,
 		question: string,
-		rawOptions: string[],
-		done: (value: string | undefined) => void,
+		options: OptionView[],
+		done: (value: OptionView | undefined) => void,
 	) {
 		this.tui = tui;
 		this.theme = theme;
 		this.question = question;
-		this.options = rawOptions.map(optionView);
+		this.options = options;
 		this.done = done;
 	}
 
 	invalidate(): void {
 		this.cacheWidth = undefined;
 		this.cacheSelected = undefined;
+		this.cacheRows = undefined;
 		this.cacheLines = undefined;
 	}
 
 	render(width: number): readonly string[] {
-		const panelWidth = Math.max(1, Math.min(width, PANEL_MAX_WIDTH));
-		if (this.cacheLines && this.cacheWidth === width && this.cacheSelected === this.selected) {
+		const panelWidth = Math.max(4, Math.min(width, PANEL_MAX_WIDTH));
+		const terminalRows = this.tui.terminal?.rows ?? 28;
+		if (
+			this.cacheLines &&
+			this.cacheWidth === width &&
+			this.cacheSelected === this.selected &&
+			this.cacheRows === terminalRows
+		) {
 			return this.cacheLines;
 		}
 
@@ -91,50 +102,82 @@ class QuestionPanel implements Component {
 		const contentWidth = Math.max(1, innerWidth - 2);
 		const side = theme.fg("borderMuted", "│");
 		const row = (text: string, selected = false) => {
-			const room = innerWidth - visibleWidth(text);
-			const padded = room > 0 ? text + " ".repeat(room) : truncateToWidth(text, innerWidth, "…");
+			const padded = padVisible(text, innerWidth);
 			return side + (selected ? theme.bg("selectedBg", padded) : padded) + side;
 		};
 		const blank = () => row("");
-		const hang = "    ";
+		const rule = () => row(theme.fg("borderMuted", "─".repeat(innerWidth)));
+		const hang = "      ";
 
-		const lines: string[] = [
-			theme.fg("borderMuted", `╭${"─".repeat(innerWidth)}╮`),
-			blank(),
-		];
-		for (const line of wrapPlain(this.question, contentWidth - 2)) {
-			lines.push(row(`  ${theme.fg("accent", theme.bold(line))}`));
+		const headerLines: string[] = [frameTitle(theme, "Question", panelWidth), blank()];
+		for (const line of wrapPlain(this.question, Math.max(1, contentWidth - 2))) {
+			headerLines.push(row(`  ${theme.fg("accent", theme.bold(line))}`));
 		}
-		lines.push(blank());
+		headerLines.push(rule());
 
-		this.rows = [];
-		this.options.forEach((option, index) => {
-			if (index > 0) lines.push(blank());
+		// Render each option block first so we can scroll cleanly on short terminals.
+		const blocks: Array<{ index: number; lines: string[] }> = this.options.map((option, index) => {
 			const selected = index === this.selected;
 			const marker = selected ? theme.fg("accent", "▸") : " ";
-			const labelLines = wrapPlain(option.label || OTHER, contentWidth - hang.length);
+			const num = theme.fg("dim", `${index + 1}.`);
+			const optionLines: string[] = [];
+			const labelLines = wrapPlain(option.label || OTHER, Math.max(1, contentWidth - hang.length));
 			labelLines.forEach((line, lineIndex) => {
-				const prefix = lineIndex === 0 ? `  ${marker} ` : hang;
+				const prefix = lineIndex === 0 ? `  ${marker} ${num} ` : hang;
 				const text = selected ? theme.fg("accent", line) : theme.fg("text", line);
-				this.rows.push({ y: lines.length, index });
-				lines.push(row(prefix + text, selected));
+				optionLines.push(row(prefix + text, selected));
 			});
 			if (option.description) {
-				for (const line of wrapPlain(option.description, contentWidth - hang.length)) {
-					this.rows.push({ y: lines.length, index });
-					lines.push(row(hang + theme.fg("muted", line), selected));
+				for (const line of wrapPlain(option.description, Math.max(1, contentWidth - hang.length))) {
+					optionLines.push(row(hang + theme.fg("muted", line), selected));
 				}
 			}
+			return { index, lines: optionLines };
 		});
 
-		lines.push(blank());
-		lines.push(row(`  ${theme.fg("dim", "↑↓ navigate  enter select  esc/ctrl+c cancel")}`));
+		const maxBodyRows = Math.max(6, terminalRows - headerLines.length - 5);
+		const allBodyRows: Array<{ line: string; index?: number }> = [];
+		let selectedRowStart = 0;
+		let selectedRowEnd = 0;
+		blocks.forEach((block, idx) => {
+			if (idx > 0) allBodyRows.push({ line: blank() });
+			if (block.index === this.selected) selectedRowStart = allBodyRows.length;
+			for (const line of block.lines) allBodyRows.push({ line, index: block.index });
+			if (block.index === this.selected) selectedRowEnd = allBodyRows.length;
+		});
+
+		let startRow = 0;
+		if (allBodyRows.length > maxBodyRows) {
+			if (selectedRowEnd > maxBodyRows) {
+				startRow = Math.min(allBodyRows.length - maxBodyRows, Math.max(0, selectedRowStart - 2));
+			}
+		}
+		const visibleBody = allBodyRows.slice(startRow, startRow + maxBodyRows);
+
+		const lines = [...headerLines];
+		this.rows = [];
+		for (const entry of visibleBody) {
+			if (entry.index !== undefined) this.rows.push({ y: lines.length, index: entry.index });
+			lines.push(entry.line);
+		}
+		if (allBodyRows.length > maxBodyRows) {
+			lines.push(row(`  ${theme.fg("dim", `↕ option ${this.selected + 1}/${this.options.length}`)}`));
+		}
+
+		lines.push(rule());
+		lines.push(row(`  ${theme.fg("dim", "↑↓/1-9/click select · enter confirm · esc cancel")}`));
 		lines.push(theme.fg("borderMuted", `╰${"─".repeat(innerWidth)}╯`));
+
+		const leftPad = Math.max(0, Math.floor((width - panelWidth) / 2));
+		this.panelLeft = leftPad;
+		this.panelRight = leftPad + panelWidth;
+		const padded = leftPad > 0 ? lines.map((line) => " ".repeat(leftPad) + line) : lines;
 
 		this.cacheWidth = width;
 		this.cacheSelected = this.selected;
-		this.cacheLines = lines;
-		return lines;
+		this.cacheRows = terminalRows;
+		this.cacheLines = padded;
+		return padded;
 	}
 
 	private select(index: number): void {
@@ -148,15 +191,24 @@ class QuestionPanel implements Component {
 	handleInput(data: string): void {
 		if (matchesKey(data, "up") || data === "k") this.select(this.selected - 1);
 		else if (matchesKey(data, "down") || data === "j") this.select(this.selected + 1);
-		else if (matchesKey(data, "enter")) this.done(this.options[this.selected]?.label);
+		else if (matchesKey(data, "enter")) this.done(this.options[this.selected]);
 		else if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) this.done(undefined);
+		else if (/^[1-9]$/.test(data)) {
+			const idx = Number(data) - 1;
+			if (idx < this.options.length) this.done(this.options[idx]);
+		}
 	}
 
 	handleMouse(event: TuiMouseEvent): { handled: boolean } | undefined {
+		if (event.type === "wheel" && typeof event.wheelDelta === "number" && event.wheelDelta !== 0) {
+			this.select(this.selected + (event.wheelDelta > 0 ? 1 : -1));
+			return { handled: true };
+		}
 		if (event.type !== "click" || event.button !== "left") return undefined;
+		if (event.x < this.panelLeft || event.x >= this.panelRight) return undefined;
 		const row = this.rows.find((item) => item.y === event.y);
 		if (!row) return undefined;
-		this.done(this.options[row.index]?.label);
+		this.done(this.options[row.index]);
 		return { handled: true };
 	}
 }
@@ -169,18 +221,23 @@ async function ask(
 ): Promise<string | undefined> {
 	if (options.length === 0) return ctx.ui.input(question, "Your answer");
 
-	const choices = allowOther ? [...options, OTHER] : [...options];
-	let choice: string | undefined;
+	const views: OptionView[] = options.map((raw) => optionView(raw, false));
+	if (allowOther) views.push({ label: OTHER, description: "", isOther: true });
+
+	let picked: OptionView | undefined;
 	if (ctx.mode === "tui") {
-		choice = await ctx.ui.custom<string | undefined>(
-			(tui, theme, _keybindings, done) => new QuestionPanel(tui, theme, question, choices, done),
+		picked = await ctx.ui.custom<OptionView | undefined>(
+			(tui, theme, _keybindings, done) => new QuestionPanel(tui, theme, question, views, done),
 			{ blocked: { kind: "question", message: question } },
 		);
 	} else {
-		choice = await ctx.ui.select(question, choices, { blockedKind: "question" });
+		const labels = views.map((view) => (view.description ? `${view.label} — ${view.description}` : view.label));
+		const chosen = await ctx.ui.select(question, labels, { blockedKind: "question" });
+		const idx = chosen ? labels.indexOf(chosen) : -1;
+		picked = idx >= 0 ? views[idx] : undefined;
 	}
-	if (choice === undefined) return undefined;
-	return choice === OTHER ? await ctx.ui.input(question, "Your answer") : choice;
+	if (!picked) return undefined;
+	return picked.isOther ? await ctx.ui.input(question, "Your answer") : picked.label;
 }
 
 export default function askUser(pi: ExtensionAPI): void {

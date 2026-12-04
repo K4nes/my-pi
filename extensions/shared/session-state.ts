@@ -1,16 +1,13 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import { applyTodoAction, type TodoItem, type TodoStatus } from "./todo-reducer.ts";
+
+export type { TodoItem, TodoStatus };
 
 export type PermissionMode = "full" | "ask" | "auto" | "strict";
-export type TodoStatus = "pending" | "in_progress" | "done";
 
-export interface TodoItem {
-	id: number;
-	text: string;
-	status: TodoStatus;
-	phase: string;
-}
+export const STATE_CHANGED_EVENT = "my-pi:state-changed";
 
 export interface Checkpoint {
 	id: string;
@@ -83,62 +80,14 @@ function applyNestedTodoCall(state: SessionState, rawArgs: unknown): void {
 			return;
 		}
 	}
-	if (!isRecord(parsed)) return;
-	const action = parsed.action;
-	if (typeof action !== "string") return;
-
-	if (action === "clear") {
-		state.todos = [];
-		state.nextTodoId = 1;
-		return;
-	}
-
-	if (action === "add") {
-		const items = Array.isArray(parsed.items) ? parsed.items : [];
-		const phase = typeof parsed.phase === "string" ? parsed.phase.trim() : "";
-		const additions = items.length > 0 ? items : [{ text: parsed.text, phase: parsed.phase }];
-		for (const item of additions) {
-			if (!isRecord(item) || typeof item.text !== "string") continue;
-			const text = item.text.trim();
-			if (!text) continue;
-			const itemPhase = typeof item.phase === "string" && item.phase.trim() ? item.phase.trim() : phase || "Tasks";
-			state.todos.push({ id: state.nextTodoId++, text, status: "pending", phase: itemPhase });
-		}
-		return;
-	}
-
-	const rawId = parsed.id;
-	const id =
-		typeof rawId === "number" && Number.isSafeInteger(rawId)
-			? rawId
-			: typeof rawId === "string" && /^\d+$/.test(rawId)
-				? Number(rawId)
-				: undefined;
-	if (id === undefined) return;
-	const todo = state.todos.find((item) => item.id === id);
-	if (!todo) return;
-
-	if (action === "start") {
-		for (const item of state.todos) {
-			if (item.status === "in_progress" && item.id !== id) item.status = "pending";
-		}
-		todo.status = "in_progress";
-	} else if (action === "done") {
-		todo.status = "done";
-		if (state.todos.every((item) => item.status === "done")) {
-			state.todos = [];
-			state.nextTodoId = 1;
-		}
-	} else if (action === "remove") {
-		state.todos = state.todos.filter((item) => item.id !== id);
-		if (state.todos.length > 0 && state.todos.every((item) => item.status === "done")) {
-			state.todos = [];
-			state.nextTodoId = 1;
-		}
-	} else if (action === "update") {
-		if (typeof parsed.text === "string" && parsed.text.trim()) todo.text = parsed.text.trim();
-		if (typeof parsed.phase === "string" && parsed.phase.trim()) todo.phase = parsed.phase.trim();
-	}
+	if (!isRecord(parsed) || typeof parsed.action !== "string") return;
+	applyTodoAction(state, {
+		action: parsed.action,
+		id: typeof parsed.id === "number" || typeof parsed.id === "string" ? parsed.id : undefined,
+		text: typeof parsed.text === "string" ? parsed.text : undefined,
+		phase: typeof parsed.phase === "string" ? parsed.phase : undefined,
+		items: Array.isArray(parsed.items) ? (parsed.items as Array<{ text?: unknown; phase?: unknown }>) : undefined,
+	});
 }
 
 /**
@@ -149,46 +98,52 @@ function applyNestedTodoCall(state: SessionState, rawArgs: unknown): void {
  * Codemode nested calls do not persist their toolResult details, so replay their
  * args. Custom entries carrying the nested toolCallId win over that replay.
  */
-export function readSessionState(ctx: ExtensionContext): SessionState {
+export function readSessionStateFromBranch(branch: readonly unknown[]): SessionState {
 	const state = emptySessionState();
-	const branch = ctx.sessionManager.getBranch();
 	const appliedNestedTodoCalls = new Set<string>();
 
-	for (const entry of branch) {
-		if (entry.type !== "custom" || !isTodoEntry(entry.customType)) continue;
-		const data = entry.data;
+	for (const rawEntry of branch) {
+		if (!isRecord(rawEntry)) continue;
+		if (rawEntry.type !== "custom" || typeof rawEntry.customType !== "string" || !isTodoEntry(rawEntry.customType)) {
+			continue;
+		}
+		const data = rawEntry.data;
 		if (Value.Check(TodoDetailsSchema, data) && typeof data.toolCallId === "string") {
 			appliedNestedTodoCalls.add(data.toolCallId);
 		}
 	}
 
-	for (const entry of branch) {
-		if (entry.type === "custom") {
-			const data = entry.data;
-			if (isPermissionsEntry(entry.customType) && Value.Check(PermissionsEntrySchema, data)) {
+	for (const rawEntry of branch) {
+		if (!isRecord(rawEntry)) continue;
+		if (rawEntry.type === "custom" && typeof rawEntry.customType === "string") {
+			const data = rawEntry.data;
+			if (isPermissionsEntry(rawEntry.customType) && Value.Check(PermissionsEntrySchema, data)) {
 				state.permissionMode = data.mode;
-			} else if (isCheckpointEntry(entry.customType) && Value.Check(CheckpointSchema, data)) {
+			} else if (isCheckpointEntry(rawEntry.customType) && Value.Check(CheckpointSchema, data)) {
 				state.checkpoints.push({ ...data });
-			} else if (isTodoEntry(entry.customType) && Value.Check(TodoDetailsSchema, data)) {
+			} else if (isTodoEntry(rawEntry.customType) && Value.Check(TodoDetailsSchema, data)) {
 				state.todos = data.todos.map((todo) => ({ ...todo }));
 				state.nextTodoId = Math.max(1, data.nextId, ...state.todos.map((todo) => todo.id + 1));
 			}
-		} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "todo") {
-			const details = entry.message.details;
-			if (!Value.Check(TodoDetailsSchema, details)) continue;
-			state.todos = details.todos.map((todo) => ({ ...todo }));
-			state.nextTodoId = Math.max(
-				1,
-				Number.isSafeInteger(details.nextId) ? details.nextId : 1,
-				...state.todos.map((todo) => todo.id + 1),
-			);
-		} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "codemode") {
-			const details = entry.message.details;
-			if (!isRecord(details) || !Array.isArray(details.calls)) continue;
-			for (const call of details.calls) {
-				if (!isRecord(call) || call.name !== "todo" || call.status !== "ok") continue;
-				if (typeof call.id === "string" && appliedNestedTodoCalls.has(call.id)) continue;
-				applyNestedTodoCall(state, call.args);
+		} else if (rawEntry.type === "message" && isRecord(rawEntry.message)) {
+			const message = rawEntry.message;
+			if (message.role === "toolResult" && message.toolName === "todo") {
+				const details = message.details;
+				if (!Value.Check(TodoDetailsSchema, details)) continue;
+				state.todos = details.todos.map((todo) => ({ ...todo }));
+				state.nextTodoId = Math.max(
+					1,
+					Number.isSafeInteger(details.nextId) ? details.nextId : 1,
+					...state.todos.map((todo) => todo.id + 1),
+				);
+			} else if (message.role === "toolResult" && message.toolName === "codemode") {
+				const details = message.details;
+				if (!isRecord(details) || !Array.isArray(details.calls)) continue;
+				for (const call of details.calls) {
+					if (!isRecord(call) || call.name !== "todo" || call.status !== "ok") continue;
+					if (typeof call.id === "string" && appliedNestedTodoCalls.has(call.id)) continue;
+					applyNestedTodoCall(state, call.args);
+				}
 			}
 		}
 	}
@@ -197,19 +152,26 @@ export function readSessionState(ctx: ExtensionContext): SessionState {
 	return state;
 }
 
-export function savePermissions(pi: ExtensionAPI, mode: PermissionMode): void {
-	pi.appendEntry("pi-permissions", { mode });
+export function readSessionState(ctx: ExtensionContext): SessionState {
+	return readSessionStateFromBranch(ctx.sessionManager.getBranch());
 }
 
-/** Persist todo mutations made by commands (tool calls persist via details). */
+export function savePermissions(pi: ExtensionAPI, mode: PermissionMode): void {
+	pi.appendEntry("pi-permissions", { mode });
+	pi.events.emit(STATE_CHANGED_EVENT, { kind: "permissions", mode });
+}
+
+/** Persist todo mutations made by commands and codemode nested calls (tool calls also persist via details). */
 export function saveTodos(pi: ExtensionAPI, todos: TodoItem[], nextTodoId: number, toolCallId?: string): void {
 	pi.appendEntry("pi-todos", {
 		todos,
 		nextId: nextTodoId,
 		...(toolCallId ? { toolCallId } : {}),
 	});
+	pi.events.emit(STATE_CHANGED_EVENT, { kind: "todos" });
 }
 
 export function saveCheckpoint(pi: ExtensionAPI, checkpoint: Checkpoint): void {
 	pi.appendEntry("pi-checkpoint", checkpoint);
+	pi.events.emit(STATE_CHANGED_EVENT, { kind: "checkpoint", id: checkpoint.id });
 }

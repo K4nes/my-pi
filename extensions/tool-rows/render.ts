@@ -1,9 +1,9 @@
-import {
+import type {
 	AssistantMessageComponent,
+	Theme,
 	ToolExecutionComponent,
-	type Theme,
-	type ToolRenderers,
-	type ToolRenderResultOptions,
+	ToolRenderers,
+	ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import {
 	type Component,
@@ -16,8 +16,8 @@ import {
 
 /**
  * Rendering for one-line tool rows, shared by the public resolver and by the
- * optional prototype patches. Nothing here touches a Pi class: the patches read
- * these helpers, never the other way around.
+ * optional prototype patches. Nothing here imports a Pi class at runtime:
+ * the patches read these helpers, never the other way around.
  */
 
 const MAX_SUMMARY_WIDTH = 100;
@@ -34,6 +34,7 @@ export type ToolResult = Parameters<ResultRenderer>[0];
 export interface ToolInternals {
 	toolCallId: string;
 	toolName: string;
+	expanded: boolean;
 	outputPad: number;
 	rendererState: Record<string, unknown>;
 	ui: { requestRender(force?: boolean): void };
@@ -53,14 +54,50 @@ interface TextCache {
 	padding: number;
 }
 
-interface CompactParts {
+export interface CompactParts {
 	prefix: string;
 	summary: string;
 	suffix: string;
 }
 
+/** Width-aware 1-line component so rows fit any terminal width even without prototype patches. */
+class CompactRowComponent implements Component {
+	private padding: number;
+	private parts: CompactParts | undefined;
+	private readonly text: Text;
+
+	constructor(padding: number) {
+		this.padding = padding;
+		this.text = new Text("", padding, 0);
+	}
+
+	update(parts: CompactParts, padding: number): void {
+		this.parts = parts;
+		if (this.padding !== padding) {
+			this.padding = padding;
+			this.text.setPaddingX(padding);
+		}
+		this.text.invalidate();
+	}
+
+	invalidate(): void {
+		this.text.invalidate();
+	}
+
+	render(width: number): readonly string[] {
+		if (!this.parts) return [];
+		const contentWidth = Math.max(1, width - this.padding * 2);
+		const room = contentWidth - visibleWidth(this.parts.prefix) - visibleWidth(this.parts.suffix);
+		const summary = this.parts.summary && room > 4 ? truncateToWidth(this.parts.summary, room, "…") : "";
+		let line = this.parts.prefix + summary + this.parts.suffix;
+		if (visibleWidth(line) > contentWidth) line = truncateToWidth(line, contentWidth, "…");
+		this.text.setText(line);
+		return this.text.render(width);
+	}
+}
+
 export interface RowState {
-	compactCall?: Text;
+	compactCall?: CompactRowComponent;
 	compactParts?: CompactParts;
 	compactPadding?: number;
 	emptyResult?: Container;
@@ -74,20 +111,26 @@ export interface RowState {
 const reasoningCache = new WeakMap<Component, TextCache>();
 export const thinkingPreference = new WeakMap<AssistantMessageComponent, boolean>();
 export const detailExpanded = new WeakMap<AssistantMessageComponent, boolean>();
-export const toolDetailExpanded = new Map<string, boolean>();
+/** Per-row click overrides. Absence means "inherit Pi's global ctrl+o expanded state". */
+export const toolDetailOverride = new Map<string, boolean>();
 
-function setToolDetailExpanded(toolCallId: string, expanded: boolean): void {
-	toolDetailExpanded.delete(toolCallId);
-	toolDetailExpanded.set(toolCallId, expanded);
-	if (toolDetailExpanded.size <= MAX_TOOL_DETAIL_STATE) return;
-	const oldest = toolDetailExpanded.keys().next();
-	if (!oldest.done) toolDetailExpanded.delete(oldest.value);
+export function setToolDetailOverride(toolCallId: string, expanded: boolean): void {
+	toolDetailOverride.delete(toolCallId);
+	toolDetailOverride.set(toolCallId, expanded);
+	if (toolDetailOverride.size <= MAX_TOOL_DETAIL_STATE) return;
+	const oldest = toolDetailOverride.keys().next();
+	if (!oldest.done) toolDetailOverride.delete(oldest.value);
 }
 
-export function toggleToolDetail(toolCallId: string): boolean {
-	const expanded = !(toolDetailExpanded.get(toolCallId) === true);
-	setToolDetailExpanded(toolCallId, expanded);
-	return expanded;
+export function resolveToolExpanded(toolCallId: string, piExpanded: boolean): boolean {
+	const override = toolDetailOverride.get(toolCallId);
+	return override !== undefined ? override : piExpanded;
+}
+
+export function toggleToolDetail(toolCallId: string, currentlyExpanded: boolean): boolean {
+	const next = !currentlyExpanded;
+	setToolDetailOverride(toolCallId, next);
+	return next;
 }
 
 // Pi has no public theme accessor outside a ctx, and a captured ctx throws after
@@ -199,14 +242,18 @@ function readRange(args: Record<string, unknown>): string {
  * The model invokes a skill by reading `<skill dir>/SKILL.md`. Detecting that
  * path lets the row name the skill instead of the file.
  */
-function skillFromReadPath(toolName: string, rawArgs: unknown): string | undefined {
+export function skillFromReadPath(toolName: string, rawArgs: unknown): string | undefined {
 	if (toolName !== "read" || typeof rawArgs !== "object" || rawArgs === null) return undefined;
 	const args = rawArgs as Record<string, unknown>;
-	const path = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : "";
-	if (!path.endsWith("SKILL.md")) return undefined;
-	const dir = path.slice(0, path.lastIndexOf("/SKILL.md"));
+	const rawPath = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : "";
+	if (!rawPath) return undefined;
+	const normalized = rawPath.replace(/\\/g, "/");
+	const suffix = "/SKILL.md";
+	if (!normalized.endsWith(suffix)) return undefined;
+	const dir = normalized.slice(0, -suffix.length).replace(/\/+$/, "");
 	if (!dir) return undefined;
-	return dir.slice(dir.lastIndexOf("/") + 1) || "skill";
+	const name = dir.slice(dir.lastIndexOf("/") + 1);
+	return name || undefined;
 }
 
 function summarize(toolName: string, rawArgs: unknown): string {
@@ -293,9 +340,9 @@ function rowState(context: CallContext | ResultContext): RowState {
 	return state;
 }
 
-export function renderCompactCall(toolName: string, rawArgs: unknown, theme: Theme, context: CallContext): Text {
+export function renderCompactCall(toolName: string, rawArgs: unknown, theme: Theme, context: CallContext): Component {
 	const state = rowState(context);
-	const text = state.compactCall ?? (state.compactCall = new Text("", context.outputPad, 0));
+	const row = state.compactCall ?? (state.compactCall = new CompactRowComponent(context.outputPad));
 	state.compactPadding = context.outputPad;
 
 	const skill = skillFromReadPath(toolName, rawArgs);
@@ -315,27 +362,21 @@ export function renderCompactCall(toolName: string, rawArgs: unknown, theme: The
 		context.durationMs !== undefined && !context.isPartial
 			? theme.fg("dim", ` · ${formatDuration(context.durationMs)}`)
 			: "";
-	state.compactParts = { prefix, summary: summaryPart, suffix };
-	text.setText(truncateToWidth(prefix + summaryPart + suffix, 120));
-	return text;
+	const parts: CompactParts = { prefix, summary: summaryPart, suffix };
+	state.compactParts = parts;
+	row.update(parts, context.outputPad);
+	return row;
 }
 
 export function compactToolLines(state: RowState, width: number, padding: number): readonly string[] {
 	const parts = state.compactParts;
-	const text = state.compactCall;
-	if (!parts || !text) return [];
+	const row = state.compactCall;
+	if (!parts || !row) return [];
 	if (state.compactPadding !== padding) {
-		text.setPaddingX(padding);
+		row.update(parts, padding);
 		state.compactPadding = padding;
 	}
-
-	const contentWidth = Math.max(1, width - padding * 2);
-	const room = contentWidth - visibleWidth(parts.prefix) - visibleWidth(parts.suffix);
-	const summary = parts.summary && room > 4 ? truncateToWidth(parts.summary, room, "…") : "";
-	let line = parts.prefix + summary + parts.suffix;
-	if (visibleWidth(line) > contentWidth) line = truncateToWidth(line, contentWidth, "…");
-	text.setText(line);
-	return text.render(width);
+	return row.render(width);
 }
 
 export function emptyResult(context: ResultContext): Container {

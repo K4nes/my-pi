@@ -1,74 +1,147 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import {
+	type Component,
+	type TUI,
+	type TuiMouseEvent,
+	matchesKey,
+	truncateToWidth,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 
-const MAX_VISIBLE_LINES = 22;
+export function padVisible(text: string, width: number): string {
+	if (width <= 0) return "";
+	const current = visibleWidth(text);
+	if (current === width) return text;
+	if (current > width) {
+		// truncateToWidth emits SGR 0 (\x1b[0m), which clears row background colors such as
+		// selectedBg. Replace it with foreground/style-only resets so selection bars stay intact.
+		return truncateToWidth(text, width, "…").replaceAll("\x1b[0m", "\x1b[22;23;24;29;39m");
+	}
+	return text + " ".repeat(width - current);
+}
+
+export function frameTitle(theme: Theme, title: string, width: number): string {
+	const maxTitle = Math.max(1, width - 6);
+	const label = ` ${theme.fg("accent", theme.bold(truncateToWidth(title, maxTitle, "…")))} `;
+	const fill = Math.max(0, width - 3 - visibleWidth(label));
+	return (
+		theme.fg("borderMuted", "╭─") +
+		label +
+		theme.fg("borderMuted", `${"─".repeat(fill)}╮`)
+	);
+}
 
 export function padBetween(left: string, right: string, width: number): string {
-	const gap = width - visibleWidth(left) - visibleWidth(right);
-	if (gap <= 0) return truncateToWidth(left, Math.max(0, width - visibleWidth(right))) + right;
+	if (width <= 0) return "";
+	const rightWidth = visibleWidth(right);
+	if (rightWidth >= width) return truncateToWidth(right, width, "…");
+	const leftWidth = visibleWidth(left);
+	const gap = width - leftWidth - rightWidth;
+	if (gap <= 0) {
+		const room = Math.max(0, width - rightWidth - 1);
+		const clippedLeft = room > 0 ? truncateToWidth(left, room, "…") : "";
+		const pad = Math.max(0, width - visibleWidth(clippedLeft) - rightWidth);
+		return clippedLeft + " ".repeat(pad) + right;
+	}
 	return left + " ".repeat(gap) + right;
 }
 
-/** A scrollable, themed read-only panel with a title. */
+/** A boxed, centered, scrollable read-only panel with keyboard and mouse-wheel support. */
 export async function showPanel(ctx: ExtensionContext, title: string, body: string[]): Promise<void> {
 	if (ctx.mode !== "tui") {
 		ctx.ui.notify(`${title}\n\n${body.join("\n")}`.slice(0, 6_000), "info");
 		return;
 	}
 
-	await ctx.ui.custom((_tui, theme, _keybindings, done) => {
+	await ctx.ui.custom((tui: TUI, theme: Theme, _keybindings, done) => {
 		let offset = 0;
 		let cachedWidth: number | undefined;
 		let cachedOffset: number | undefined;
+		let cachedRows: number | undefined;
 		let cachedLines: string[] | undefined;
 
-		const render = (width: number): string[] => {
-			if (cachedLines && cachedWidth === width && cachedOffset === offset) return cachedLines;
-			const innerWidth = Math.max(1, width - 2);
-			const maxOffset = Math.max(0, body.length - MAX_VISIBLE_LINES);
-			offset = Math.min(offset, maxOffset);
-			const visible = body.slice(offset, offset + MAX_VISIBLE_LINES);
-			const rule = theme.fg("borderMuted", "─".repeat(innerWidth));
-			const lines: string[] = [
-				theme.fg("accent", theme.bold(title)),
-				rule,
-				...visible.map((line) => truncateToWidth(line, innerWidth)),
-			];
-			if (body.length > MAX_VISIBLE_LINES) {
-				const first = offset + 1;
-				const last = Math.min(body.length, offset + MAX_VISIBLE_LINES);
-				lines.push(
-					theme.fg("dim", `↕ ${first}-${last} of ${body.length}`),
-				);
-			}
-			lines.push(rule);
-			lines.push(theme.fg("dim", "↑↓ scroll · enter/esc close"));
-			cachedWidth = width;
-			cachedOffset = offset;
-			cachedLines = lines;
-			return lines;
+		const viewportHeight = (): number => {
+			const rows = tui.terminal?.rows ?? 28;
+			return Math.max(6, Math.min(22, rows - 9));
 		};
 
-		return {
-			render,
+		const scrollBy = (delta: number): void => {
+			const maxOffset = Math.max(0, body.length - viewportHeight());
+			const next = Math.max(0, Math.min(maxOffset, offset + delta));
+			if (next === offset) return;
+			offset = next;
+			cachedLines = undefined;
+			tui.requestRender();
+		};
+
+		const component: Component = {
+			capturesViewportInput: true,
+			render(width: number): string[] {
+				const maxVisible = viewportHeight();
+				if (cachedLines && cachedWidth === width && cachedOffset === offset && cachedRows === maxVisible) {
+					return cachedLines;
+				}
+				const panelWidth = Math.min(Math.max(4, width), 100);
+				const innerWidth = Math.max(1, panelWidth - 2);
+				const contentWidth = Math.max(1, innerWidth - 4);
+				const side = theme.fg("borderMuted", "│");
+				const row = (text: string) => side + padVisible(text, innerWidth) + side;
+				const blank = () => side + " ".repeat(innerWidth) + side;
+				const rule = () => row(theme.fg("borderMuted", "─".repeat(innerWidth)));
+
+				const maxOffset = Math.max(0, body.length - maxVisible);
+				offset = Math.min(offset, maxOffset);
+				const visible = body.slice(offset, offset + maxVisible);
+
+				const lines: string[] = [frameTitle(theme, title, panelWidth), blank()];
+				for (const line of visible) {
+					lines.push(row(`  ${truncateToWidth(line, contentWidth, "…")}`));
+				}
+				if (body.length > maxVisible) {
+					const first = offset + 1;
+					const last = Math.min(body.length, offset + maxVisible);
+					lines.push(blank());
+					lines.push(row(`  ${theme.fg("dim", `↕ ${first}–${last} of ${body.length}`)}`));
+				}
+				lines.push(rule());
+				lines.push(row(`  ${theme.fg("dim", "↑↓/wheel scroll · pgup/pgdn page · enter/esc/q close")}`));
+				lines.push(theme.fg("borderMuted", `╰${"─".repeat(innerWidth)}╯`));
+
+				const leftPad = Math.max(0, Math.floor((width - panelWidth) / 2));
+				const padded = leftPad > 0 ? lines.map((line) => " ".repeat(leftPad) + line) : lines;
+
+				cachedWidth = width;
+				cachedOffset = offset;
+				cachedRows = maxVisible;
+				cachedLines = padded;
+				return padded;
+			},
 			invalidate() {
 				cachedLines = undefined;
 				cachedWidth = undefined;
+				cachedOffset = undefined;
+				cachedRows = undefined;
 			},
 			handleInput(data: string) {
-				if (matchesKey(data, "escape") || matchesKey(data, "enter") || data === "q") {
+				if (matchesKey(data, "escape") || matchesKey(data, "enter") || matchesKey(data, "ctrl+c") || data === "q") {
 					done(undefined);
 					return;
 				}
-				if (matchesKey(data, "up") || data === "k") offset = Math.max(0, offset - 1);
-				else if (matchesKey(data, "down") || data === "j") offset = Math.min(Math.max(0, body.length - MAX_VISIBLE_LINES), offset + 1);
-				else if (matchesKey(data, "pageup") || data === "b") offset = Math.max(0, offset - MAX_VISIBLE_LINES);
-				else if (matchesKey(data, "pagedown") || data === " ") {
-					offset = Math.min(Math.max(0, body.length - MAX_VISIBLE_LINES), offset + MAX_VISIBLE_LINES);
+				const page = viewportHeight();
+				if (matchesKey(data, "up") || data === "k") scrollBy(-1);
+				else if (matchesKey(data, "down") || data === "j") scrollBy(1);
+				else if (matchesKey(data, "pageUp") || data === "b") scrollBy(-page);
+				else if (matchesKey(data, "pageDown") || data === " ") scrollBy(page);
+			},
+			handleMouse(event: TuiMouseEvent) {
+				if (event.type === "wheel" && typeof event.wheelDelta === "number" && event.wheelDelta !== 0) {
+					scrollBy(event.wheelDelta > 0 ? 3 : -3);
+					return { handled: true };
 				}
-				cachedLines = undefined;
+				return undefined;
 			},
 		};
+		return component;
 	});
 }
 

@@ -6,6 +6,7 @@ import {
 	extractTitle,
 	htmlToText,
 	isPrivateIp,
+	isSupportedContentType,
 	parseBingResults,
 	parseSearchResults,
 	truncateText,
@@ -66,13 +67,26 @@ async function fetchPublic(
 	throw new Error("Too many redirects.");
 }
 
+function decoderFor(contentType: string): TextDecoder {
+	const match = /;\s*charset=([^\s;]+)/i.exec(contentType);
+	const charset = match?.[1]?.replace(/^["']|["']$/g, "");
+	if (charset) {
+		try {
+			return new TextDecoder(charset, { fatal: false });
+		} catch {
+			// Unsupported label; fall back to UTF-8.
+		}
+	}
+	return new TextDecoder("utf-8", { fatal: false });
+}
+
 async function readBody(response: Response): Promise<{ text: string; contentType: string }> {
+	const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
 	const length = Number(response.headers.get("content-length") ?? 0);
 	if (length > MAX_BODY) {
 		await response.body?.cancel();
 		throw new Error(`Response is too large (${length} bytes; limit ${MAX_BODY}).`);
 	}
-	const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
 	if (!response.body) return { text: "", contentType };
 
 	const reader = response.body.getReader();
@@ -88,8 +102,8 @@ async function readBody(response: Response): Promise<{ text: string; contentType
 		}
 		chunks.push(value);
 	}
-	const buffer = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
-	return { text: new TextDecoder("utf-8", { fatal: false }).decode(buffer), contentType };
+	const buffer = Buffer.concat(chunks);
+	return { text: decoderFor(contentType).decode(buffer), contentType };
 }
 
 async function search(query: string, maxResults: number, signal: AbortSignal | undefined): Promise<SearchResult[]> {
@@ -156,10 +170,12 @@ export default function web(pi: ExtensionAPI): void {
 				signal,
 				"text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5",
 			);
-			const { text: raw, contentType } = await readBody(response);
-			if (contentType && !/^(?:text\/|application\/(?:json|xml|javascript|xhtml\+xml))/.test(contentType)) {
-				throw new Error(`Unsupported content type: ${contentType.split(";")[0]}`);
+			const headerContentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+			if (!isSupportedContentType(headerContentType)) {
+				await response.body?.cancel();
+				throw new Error(`Unsupported content type: ${headerContentType.split(";")[0]}`);
 			}
+			const { text: raw, contentType } = await readBody(response);
 			const isMarkup = /html|xml/.test(contentType) || /<html[\s>]/i.test(raw.slice(0, 1_000));
 			const title = isMarkup ? extractTitle(raw) : "";
 			const text = isMarkup ? htmlToText(raw) : raw;

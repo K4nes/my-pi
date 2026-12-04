@@ -24,7 +24,7 @@ A run shows one line per tool call, then the answer:
 
 | Part | Folder | What it does |
 | --- | --- | --- |
-| Startup panel | `startup-panel.ts` | Loaded resources as short rows with counts. `ctrl+o` shows every name. |
+| Startup panel | `startup-panel.ts` | Loaded resources as short rows with counts in the `pi-dev` palette (`PI_STARTUP_PALETTE=neon` for neon). `ctrl+o` shows every name. |
 | Status footer | `footer/` | Two lines under the editor: speed, tasks, branch, folder, model, cost, context use, cache hit. |
 | Tool rows | `tool-rows/` | One line per tool call. Click a line to open its output. |
 | Tasks | `todos/` | A `todo` tool, a live list, and `/todos`. The list clears itself when all items are done. |
@@ -37,7 +37,7 @@ A run shows one line per tool call, then the answer:
 | Images | `image-paste/` | `ctrl+v` pastes a clipboard image. |
 | Workbench | `workbench/` | Git checkpoints and session summaries. |
 | Shared code | `shared/` | Not an extension. Types and helpers the folders import. |
-| Streaming patch | `patches/` | Optional. Data-driven patch for Pi's render loop; the installer copies it but does not apply it. |
+| Streaming perf | `stream-perf/` | Incremental streaming syntax highlighting, LRU wrapped-line cache, and optional repaint throttle (pure runtime, automatic across Pi updates). |
 | Theme | `themes/pi-dev.json` | A dark theme with teal, violet, and amber colors. |
 
 ## Requirements
@@ -63,9 +63,9 @@ A run shows one line per tool call, then the answer:
 3. Start Pi again. Run `/doctor` to check the install.
 
 Already have this folder? Run `./install.sh` inside it. The installer copies
-every feature folder, `shared/`, the startup panel, the theme, and the patch
-applier, then sets `theme` and `quietStartup`. It keeps your other settings.
-Run it again after `git pull` to update.
+every feature folder, `shared/`, the startup panel, and the theme, then sets
+`theme` and `quietStartup`. It keeps your other settings. Run it again after
+`git pull` to update.
 
 Upgrading from the old single folder? The installer removes
 `extensions/pi-dev` for you. Old sessions still work: the task, permission, and
@@ -76,11 +76,11 @@ checkpoint entries written by that folder are still read.
 | Command | Folder | What it does |
 | --- | --- | --- |
 | `/pi-dev` | `workbench/` | Shows every command and shortcut. |
-| `/todos [list\|add\|start\|done\|remove\|clear]` | `todos/` | Shows or changes the task list. |
+| `/todos [list\|add\|start\|done\|update\|remove\|clear]` | `todos/` | Interactive task manager or quick task updates. |
 | `/subagents` | `subagent/` | Chooses the model (type to filter) and the effort for each subagent. |
 | `/permissions [full\|ask\|auto\|strict\|reset]` | `permissions/` | Shows or changes the command guard. |
 | `/checkpoint [label]` | `workbench/` | Saves a snapshot of tracked files. |
-| `/checkpoints` | `workbench/` | Lists the snapshots. |
+| `/checkpoints [prune [keep]]` | `workbench/` | Lists snapshots or prunes older refs (default keeps 10). |
 | `/rewind [n]` | `workbench/` | Stashes your work, then applies a snapshot. |
 | `/undo` | `workbench/` | Applies the newest snapshot. |
 | `/diff` | `workbench/` | Shows git status and a diff summary. |
@@ -99,8 +99,8 @@ rm -rf ~/.pi/agent/extensions/footer      # Pi's own footer comes back
 rm -rf ~/.pi/agent/extensions/tool-rows   # Pi's own tool boxes come back
 ```
 
-`footer/` and `tool-rows/` change how Pi draws. If a Pi upgrade breaks a
-message, remove `tool-rows/` first.
+`footer/`, `tool-rows/`, and `stream-perf/` change how Pi draws. If a Pi
+upgrade breaks a message, remove `tool-rows/` or `stream-perf/` first.
 
 ## Docs
 
