@@ -7,9 +7,15 @@ import { readSessionStateFromBranch } from "../extensions/shared/session-state.t
 import { resolveToolExpanded, skillFromReadPath, toggleToolDetail, toolDetailOverride } from "../extensions/tool-rows/render.ts";
 import { type AgentResult, batchConcurrency, creditUsage, usageRecords } from "../extensions/subagent/runner.ts";
 import { isChatModel } from "../extensions/subagent/ui.ts";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { Image, resetCapabilitiesCache, setCapabilities, visibleWidth } from "@earendil-works/pi-tui";
 import { extractPrintableInput, formatCells } from "../extensions/shared/menu.ts";
 import { isPrintable } from "../extensions/shared/ui.ts";
+import {
+	type PreviewBlock,
+	joinPreviewRow,
+	kittyColumns,
+	packPreviewRows,
+} from "../extensions/image-paste/index.ts";
 
 test("servers: parseSs captures multiple PIDs per socket and ignores unowned LISTEN lines", () => {
 	const ss = [
@@ -302,4 +308,63 @@ test("subagent: isChatModel rejects image and classifier models", () => {
 	assert.equal(isChatModel({ type: "chat", provider: "p", id: "m" } as never), true);
 	assert.equal(isChatModel({ type: "image", provider: "p", id: "m" } as never), false);
 	assert.equal(isChatModel({ type: "classifier", provider: "p", id: "m" } as never), false);
+});
+
+function previewBlock(label: string, imageLines: string[], width: number): PreviewBlock {
+	return { label, imageLines, width, kitty: kittyColumns(imageLines[0] ?? "") !== undefined };
+}
+
+test("image-paste: kittyColumns reads the c= control from a graphics command", () => {
+	assert.equal(kittyColumns("\x1b_Ga=T,f=100,q=2,C=1,c=28,r=5;AAAA\x1b\\"), 28);
+	assert.equal(kittyColumns("plain text"), undefined);
+	assert.equal(kittyColumns("\x1b_Ga=T,f=100;AAAA\x1b\\"), undefined);
+	assert.equal(kittyColumns("\x1b]1337;File=;width=20:AAAA\x07"), undefined);
+});
+
+test("image-paste: packPreviewRows puts pasted previews side by side when they fit", () => {
+	assert.deepEqual(packPreviewRows([{ width: 28 }, { width: 28 }], 100), [[0, 1]]);
+	assert.deepEqual(packPreviewRows([{ width: 48 }, { width: 48 }], 90), [[0], [1]]);
+	assert.deepEqual(packPreviewRows([{ width: 40 }, { width: 40 }, { width: 40 }], 100), [[0, 1], [2]]);
+	assert.deepEqual(packPreviewRows([{ width: 30 }, { width: 30 }, { width: 30 }], 100), [[0, 1, 2]]);
+	assert.deepEqual(packPreviewRows([], 80), []);
+});
+
+test("image-paste: joinPreviewRow places Kitty images on one line with a cursor move", () => {
+	const seqA = "\x1b_Ga=T,f=100,q=2,C=1,c=4,r=2;AAAA\x1b\\";
+	const seqB = "\x1b_Ga=T,f=100,q=2,C=1,c=4,r=2;BBBB\x1b\\";
+	const lines = joinPreviewRow([
+		previewBlock(" [1]  ", [seqA, ""], 6),
+		previewBlock(" [2]   ", [seqB, ""], 7),
+	]);
+	assert.equal(lines.length, 3);
+	assert.ok(lines[1]?.includes(seqA) && lines[1]?.includes(seqB), "both images share the image row");
+	assert.ok(lines[1]?.includes("\x1b[8C"), "cursor moves past the first column and the gap");
+	assert.equal(lines[1]?.startsWith(seqA), true);
+	assert.ok(lines[1]?.endsWith(seqB));
+	assert.equal(lines[2]?.trim(), "");
+});
+
+test("image-paste: joinPreviewRow pads text previews so columns line up", () => {
+	const lines = joinPreviewRow([
+		previewBlock("A   ", ["img ", "img2"], 4),
+		previewBlock("B  ", ["x  "], 3),
+	]);
+	assert.deepEqual(lines, ["A     B  ", "img   x  ", "img2     "]);
+});
+
+test("image-paste: a real Kitty render packs side by side with the parsed column width", () => {
+	setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+	try {
+		const png =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+		const image = new Image(png, "image/png", { fallbackColor: (value) => value }, { maxWidthCells: 20, maxHeightCells: 4 });
+		const lines = [...image.render(100)];
+		const columns = kittyColumns(lines[0] ?? "");
+		assert.ok(columns !== undefined && columns > 0, "render encodes c=");
+		const row = joinPreviewRow([previewBlock(" [1] ", lines, columns!), previewBlock(" [2] ", lines, columns!)]);
+		assert.ok(row[1]?.includes(`\x1b[${columns + 2}C`));
+		assert.equal(row[1]?.split("\x1b_G").length, 3, "one graphics command per image");
+	} finally {
+		resetCapabilitiesCache();
+	}
 });
