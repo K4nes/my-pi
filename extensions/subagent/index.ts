@@ -13,6 +13,7 @@ import {
 	runTask,
 	type SubagentDetails,
 	type TaskRequest,
+	creditUsage,
 } from "./runner.ts";
 import { configureSubagents } from "./ui.ts";
 
@@ -89,7 +90,19 @@ export default function subagent(pi: ExtensionAPI): void {
 			);
 			const isError = results.some((result) => result.status !== "completed");
 			const text = results.map(formatResult).join("\n\n");
-			const usage = aggregateUsage(results);
+			// The child runs with --no-session, so credit its spend to this session. Pi's footer and /session
+			// count usage entries; the tool-result usage below is only a fallback for hosts without appendUsage
+			// or when the runtime went stale mid-batch.
+			const credited =
+				typeof pi.appendUsage === "function"
+					? creditUsage(
+							results,
+							(record) => pi.appendUsage(record),
+							ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined,
+						)
+					: [];
+			const creditedResults = new Set(credited.map((item) => item.result));
+			const usage = aggregateUsage(results.filter((result) => !creditedResults.has(result)));
 			return {
 				content: [{ type: "text", text: clip(text, 60_000) }],
 				details: { results, isError } satisfies SubagentDetails,

@@ -3,10 +3,11 @@ import {
 	type Component,
 	type TUI,
 	type TuiMouseEvent,
+	decodePrintableKey,
 	matchesKey,
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
-import { frameTitle, padVisible } from "./ui.ts";
+import { frameTitle, isPrintable, padVisible } from "./ui.ts";
 
 export interface MenuItem {
 	value: string;
@@ -52,14 +53,17 @@ export function formatCells(cells: string[], widths: number[], contentWidth: num
 	return padVisible(truncateToWidth(line, contentWidth, "…"), contentWidth);
 }
 
-/** Unwraps bracketed-paste sequences so pasted text enters FilterList cleanly. */
+/** Unwraps bracketed paste sequences and decodes CSI-u / modifyOtherKeys text for FilterList. */
 export function extractPrintableInput(data: string): string {
 	let raw = data;
 	if (raw.startsWith("\x1b[200~")) {
 		raw = raw.slice(6);
 		if (raw.endsWith("\x1b[201~")) raw = raw.slice(0, -6);
-	} else if (raw.startsWith("\x1b")) {
-		return "";
+	} else {
+		const decoded = decodePrintableKey(raw);
+		if (decoded !== undefined) return decoded;
+		// Remaining escape sequences are keys, not text.
+		if (raw.startsWith("\x1b")) return "";
 	}
 	return Array.from(raw)
 		.filter((char) => {
@@ -232,11 +236,11 @@ export class MenuPanel implements Component {
 	}
 
 	handleInput(data: string): void {
-		if (matchesKey(data, "up") || data === "k") {
+		if (matchesKey(data, "up") || isPrintable(data, "k")) {
 			this.select(this.selected - 1);
 			return;
 		}
-		if (matchesKey(data, "down") || data === "j") {
+		if (matchesKey(data, "down") || isPrintable(data, "j")) {
 			this.select(this.selected + 1);
 			return;
 		}

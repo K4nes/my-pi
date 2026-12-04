@@ -11,11 +11,18 @@ export interface Usage {
 	cacheRead: number;
 	cacheWrite: number;
 	cost: number;
+	cacheWrite1h?: number;
+	reasoning?: number;
+	imageOutput?: number;
 }
 
 export interface AgentResult {
 	agent: AgentName;
 	model: string | undefined;
+	/** Provider reported on the child's messages; used to attribute usage, not for display. */
+	provider?: string;
+	/** Model reported on the child's messages; the configured name may be an alias. */
+	responseModel?: string;
 	task: string;
 	status: "running" | "completed" | "failed" | "aborted";
 	output: string;
@@ -152,6 +159,8 @@ interface PartialState {
 	toolCalls: number;
 	lastTool: string | undefined;
 	usage: Usage;
+	provider?: string;
+	responseModel?: string;
 	stopReason: string | undefined;
 	error: string | undefined;
 }
@@ -177,12 +186,28 @@ function parseEventLine(line: string, result: PartialState): boolean {
 	if (typeof message !== "object" || message === null) return false;
 	if (!("role" in message) || message.role !== "assistant") return false;
 
+	if ("provider" in message && typeof message.provider === "string") result.provider = message.provider;
+	if ("responseModel" in message && typeof message.responseModel === "string") {
+		result.responseModel = message.responseModel;
+	} else if ("model" in message && typeof message.model === "string") {
+		result.responseModel = message.model;
+	}
+
 	const usage = "usage" in message ? message.usage : undefined;
 	if (typeof usage === "object" && usage !== null) {
 		if ("input" in usage && typeof usage.input === "number") result.usage.input += usage.input;
 		if ("output" in usage && typeof usage.output === "number") result.usage.output += usage.output;
 		if ("cacheRead" in usage && typeof usage.cacheRead === "number") result.usage.cacheRead += usage.cacheRead;
 		if ("cacheWrite" in usage && typeof usage.cacheWrite === "number") result.usage.cacheWrite += usage.cacheWrite;
+		if ("cacheWrite1h" in usage && typeof usage.cacheWrite1h === "number") {
+			result.usage.cacheWrite1h = (result.usage.cacheWrite1h ?? 0) + usage.cacheWrite1h;
+		}
+		if ("reasoning" in usage && typeof usage.reasoning === "number") {
+			result.usage.reasoning = (result.usage.reasoning ?? 0) + usage.reasoning;
+		}
+		if ("imageOutput" in usage && typeof usage.imageOutput === "number") {
+			result.usage.imageOutput = (result.usage.imageOutput ?? 0) + usage.imageOutput;
+		}
 		if ("cost" in usage && typeof usage.cost === "object" && usage.cost !== null) {
 			if ("total" in usage.cost && typeof usage.cost.total === "number") result.usage.cost += usage.cost.total;
 		}
@@ -256,6 +281,8 @@ export async function runTask(
 	): AgentResult => ({
 		agent: request.agent,
 		model,
+		...(partial.provider ? { provider: partial.provider } : {}),
+		...(partial.responseModel ? { responseModel: partial.responseModel } : {}),
 		task: request.task,
 		status,
 		output,
@@ -426,12 +453,18 @@ export function aggregateUsage(results: AgentResult[]): PiUsage | undefined {
 	let cacheRead = 0;
 	let cacheWrite = 0;
 	let costTotal = 0;
+	let cacheWrite1h: number | undefined;
+	let reasoning: number | undefined;
+	let imageOutput: number | undefined;
 	for (const item of results) {
 		input += item.usage.input;
 		output += item.usage.output;
 		cacheRead += item.usage.cacheRead;
 		cacheWrite += item.usage.cacheWrite;
 		costTotal += item.usage.cost;
+		if (item.usage.cacheWrite1h !== undefined) cacheWrite1h = (cacheWrite1h ?? 0) + item.usage.cacheWrite1h;
+		if (item.usage.reasoning !== undefined) reasoning = (reasoning ?? 0) + item.usage.reasoning;
+		if (item.usage.imageOutput !== undefined) imageOutput = (imageOutput ?? 0) + item.usage.imageOutput;
 	}
 	const totalTokens = input + output + cacheRead + cacheWrite;
 	if (totalTokens === 0 && costTotal === 0) return undefined;
@@ -440,9 +473,71 @@ export function aggregateUsage(results: AgentResult[]): PiUsage | undefined {
 		output,
 		cacheRead,
 		cacheWrite,
+		...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
+		...(reasoning !== undefined ? { reasoning } : {}),
+		...(imageOutput !== undefined ? { imageOutput } : {}),
 		totalTokens,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: costTotal },
 	};
+}
+
+/**
+ * One `pi.appendUsage()` record per result that spent tokens, attributed to the child's own provider and
+ * model. The child runs with `--no-session`, so these totals reach the parent session only through here.
+ */
+export interface SubagentUsage {
+	result: AgentResult;
+	record: {
+		kind: "subagent";
+		provider: string;
+		model: string;
+		usage: PiUsage;
+		note: string;
+	};
+}
+
+export function usageRecords(
+	results: AgentResult[],
+	fallback: { provider: string; model: string } | undefined,
+): SubagentUsage[] {
+	const records: SubagentUsage[] = [];
+	for (const result of results) {
+		const usage = aggregateUsage([result]);
+		if (!usage) continue;
+		const slash = result.model?.indexOf("/") ?? -1;
+		const configuredProvider = slash > 0 ? result.model?.slice(0, slash) : undefined;
+		const configuredModel = slash > 0 ? result.model?.slice(slash + 1) : undefined;
+		const provider = result.provider ?? configuredProvider ?? fallback?.provider;
+		const model = result.responseModel ?? configuredModel ?? fallback?.model;
+		if (!provider || !model) continue;
+		records.push({
+			result,
+			record: { kind: "subagent", provider, model, usage, note: result.agent },
+		});
+	}
+	return records;
+}
+
+/**
+ * Credit each attributed result through `append`, stopping at the first failure. A stale extension runtime
+ * (for example during `/reload`) must not discard the batch: the caller keeps tool-result usage for every
+ * result that was not credited.
+ */
+export function creditUsage(
+	results: AgentResult[],
+	append: (record: SubagentUsage["record"]) => void,
+	fallback: { provider: string; model: string } | undefined,
+): SubagentUsage[] {
+	const credited: SubagentUsage[] = [];
+	for (const item of usageRecords(results, fallback)) {
+		try {
+			append(item.record);
+			credited.push(item);
+		} catch {
+			break;
+		}
+	}
+	return credited;
 }
 
 /**

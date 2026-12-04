@@ -3,10 +3,19 @@ import {
 	type Component,
 	type TUI,
 	type TuiMouseEvent,
+	decodePrintableKey,
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+
+/**
+ * True for a plain printable key, including the Kitty CSI-u and xterm `modifyOtherKeys`
+ * sequences terminals send when Pi enables the disambiguate flag.
+ */
+export function isPrintable(data: string, char: string): boolean {
+	return data === char || decodePrintableKey(data) === char;
+}
 
 export function padVisible(text: string, width: number): string {
 	if (width <= 0) return "";
@@ -123,15 +132,20 @@ export async function showPanel(ctx: ExtensionContext, title: string, body: stri
 				cachedRows = undefined;
 			},
 			handleInput(data: string) {
-				if (matchesKey(data, "escape") || matchesKey(data, "enter") || matchesKey(data, "ctrl+c") || data === "q") {
+				if (
+					matchesKey(data, "escape") ||
+					matchesKey(data, "enter") ||
+					matchesKey(data, "ctrl+c") ||
+					isPrintable(data, "q")
+				) {
 					done(undefined);
 					return;
 				}
 				const page = viewportHeight();
-				if (matchesKey(data, "up") || data === "k") scrollBy(-1);
-				else if (matchesKey(data, "down") || data === "j") scrollBy(1);
-				else if (matchesKey(data, "pageUp") || data === "b") scrollBy(-page);
-				else if (matchesKey(data, "pageDown") || data === " ") scrollBy(page);
+				if (matchesKey(data, "up") || isPrintable(data, "k")) scrollBy(-1);
+				else if (matchesKey(data, "down") || isPrintable(data, "j")) scrollBy(1);
+				else if (matchesKey(data, "pageUp") || isPrintable(data, "b")) scrollBy(-page);
+				else if (matchesKey(data, "pageDown") || isPrintable(data, " ")) scrollBy(page);
 			},
 			handleMouse(event: TuiMouseEvent) {
 				if (event.type === "wheel" && typeof event.wheelDelta === "number" && event.wheelDelta !== 0) {

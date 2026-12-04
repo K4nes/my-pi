@@ -8,7 +8,9 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { frameTitle, padVisible } from "../shared/ui.ts";
+import { frameTitle, isPrintable, padVisible } from "../shared/ui.ts";
+
+const NUMBER_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 const AskParams = Type.Object({
 	question: Type.String({ description: "A single, concrete question for the user" }),
@@ -189,13 +191,13 @@ class QuestionPanel implements Component {
 	}
 
 	handleInput(data: string): void {
-		if (matchesKey(data, "up") || data === "k") this.select(this.selected - 1);
-		else if (matchesKey(data, "down") || data === "j") this.select(this.selected + 1);
+		if (matchesKey(data, "up") || isPrintable(data, "k")) this.select(this.selected - 1);
+		else if (matchesKey(data, "down") || isPrintable(data, "j")) this.select(this.selected + 1);
 		else if (matchesKey(data, "enter")) this.done(this.options[this.selected]);
 		else if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) this.done(undefined);
-		else if (/^[1-9]$/.test(data)) {
-			const idx = Number(data) - 1;
-			if (idx < this.options.length) this.done(this.options[idx]);
+		else {
+			const index = NUMBER_KEYS.findIndex((digit) => isPrintable(data, digit));
+			if (index >= 0 && index < this.options.length) this.done(this.options[index]);
 		}
 	}
 

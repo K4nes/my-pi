@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import { MenuPanel, type MenuAction, type MenuItem } from "../shared/menu.ts";
 import { readSessionState, saveTodos, type TodoItem } from "../shared/session-state.ts";
 import { applyTodoAction, clearCompletedTodos, type TodoState } from "../shared/todo-reducer.ts";
-import { showPanel } from "../shared/ui.ts";
+import { isPrintable, showPanel } from "../shared/ui.ts";
 
 const state: TodoState = { todos: [], nextTodoId: 1 };
 
@@ -157,10 +157,10 @@ async function interactiveTodos(pi: ExtensionAPI, ctx: ExtensionContext): Promis
 					items,
 					actions,
 					onKey: (data, selectedValue) => {
-						if (data === " " && selectedValue?.startsWith("toggle:")) return selectedValue;
-						if (data === "a") return "add";
-						if (data === "c" && state.todos.length > 0) return "clear";
-						if (data === "d" && selectedValue?.startsWith("toggle:")) {
+						if (isPrintable(data, " ") && selectedValue?.startsWith("toggle:")) return selectedValue;
+						if (isPrintable(data, "a")) return "add";
+						if (isPrintable(data, "c") && state.todos.length > 0) return "clear";
+						if (isPrintable(data, "d") && selectedValue?.startsWith("toggle:")) {
 							return `remove:${selectedValue.slice("toggle:".length)}`;
 						}
 						return undefined;

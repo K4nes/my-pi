@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { basename } from "node:path";
 import {
@@ -61,12 +61,16 @@ interface UsageSnapshot {
 	cacheHitRate: number | undefined;
 }
 
-let usageCache: { key: string; value: UsageSnapshot } | undefined;
+interface UsageFields {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	cost?: { total?: number };
+}
 
-function sessionUsage(ctx: ExtensionContext): UsageSnapshot {
-	const key = ctx.sessionManager.getLeafId() ?? "";
-	if (usageCache?.key === key) return usageCache.value;
-	const branch = ctx.sessionManager.getBranch();
+/** Sum usage from the same sources Pi's own footer counts: messages, tool results, summaries, and appended usage. */
+export function sumUsage(entries: readonly SessionEntry[]): UsageSnapshot {
 	let cost = 0;
 	let input = 0;
 	let output = 0;
@@ -74,27 +78,53 @@ function sessionUsage(ctx: ExtensionContext): UsageSnapshot {
 	let cacheWrite = 0;
 	let cacheHitRate: number | undefined;
 	let rate: number | undefined;
-	for (const entry of branch) {
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		const usage = entry.message.usage;
-		cost += usage?.cost?.total ?? 0;
-		input += usage?.input ?? 0;
-		output += usage?.output ?? 0;
-		cacheRead += usage?.cacheRead ?? 0;
-		cacheWrite += usage?.cacheWrite ?? 0;
-		// Latest turn with prompt tokens: measures whether this turn's prompt hit cache.
-		const promptTokens = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
-		if (promptTokens > 0) {
-			cacheHitRate = ((usage?.cacheRead ?? 0) / promptTokens) * 100;
+
+	const add = (usage: UsageFields | undefined): void => {
+		if (!usage) return;
+		cost += usage.cost?.total ?? 0;
+		input += usage.input ?? 0;
+		output += usage.output ?? 0;
+		cacheRead += usage.cacheRead ?? 0;
+		cacheWrite += usage.cacheWrite ?? 0;
+	};
+
+	for (const entry of entries) {
+		if (entry.type === "usage") {
+			add(entry.usage);
+			continue;
 		}
-		// Keep the last valid speed reading across 0-output / tool-only turns.
-		const generated = usage?.output ?? 0;
-		const duration = entry.message.durationMs;
-		if (generated > 0 && typeof duration === "number" && duration > 0) {
-			rate = generated / (duration / 1000);
+		if (entry.type === "message") {
+			const message = entry.message;
+			if (message.role === "assistant") {
+				add(message.usage);
+				// Latest turn with prompt tokens: measures whether this turn's prompt hit cache. Cache-warm
+				// entries are not prompt turns, so they must not set this.
+				const promptTokens =
+					(message.usage?.input ?? 0) + (message.usage?.cacheRead ?? 0) + (message.usage?.cacheWrite ?? 0);
+				cacheHitRate = promptTokens > 0 ? ((message.usage?.cacheRead ?? 0) / promptTokens) * 100 : undefined;
+				// Keep the last valid speed reading across 0-output / tool-only turns.
+				const generated = message.usage?.output ?? 0;
+				const duration = message.durationMs;
+				if (generated > 0 && typeof duration === "number" && duration > 0) rate = generated / (duration / 1000);
+			} else if (message.role === "toolResult" && message.usage) {
+				add(message.usage);
+			}
+			continue;
 		}
+		if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) add(entry.usage);
 	}
-	usageCache = { key, value: { cost, input, output, rate, cacheRead, cacheWrite, cacheHitRate } };
+
+	return { cost, input, output, rate, cacheRead, cacheWrite, cacheHitRate };
+}
+
+let usageCache: { key: string; value: UsageSnapshot } | undefined;
+
+function sessionUsage(ctx: ExtensionContext): UsageSnapshot {
+	const key = ctx.sessionManager.getLeafId() ?? "";
+	if (usageCache?.key === key) return usageCache.value;
+	// Whole-session totals, as Pi's own footer and /session report them: work done on an abandoned branch
+	// still cost money.
+	usageCache = { key, value: sumUsage(ctx.sessionManager.getEntries()) };
 	return usageCache.value;
 }
 

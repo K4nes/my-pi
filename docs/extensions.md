@@ -1,6 +1,6 @@
 # Extensions
 
-my-pi is a set of Pi 1.7.0 extensions, one folder per feature. Each folder is a
+my-pi is a set of Pi 1.8.0 extensions, one folder per feature. Each folder is a
 Pi extension on its own: delete its folder from `~/.pi/agent/extensions/` and
 only that feature goes away.
 
@@ -26,11 +26,11 @@ folders import it.
 
 | Folder | Commands | Tools | Hooks and UI |
 | --- | --- | --- | --- |
-| `footer/` | — | — | Replaces the footer and the window title. |
+| `footer/` | — | — | Replaces the footer and the window title; counts model, tool, compaction, and subagent spend. |
 | `tool-rows/` | — | — | One line per tool call. Two files draw, one file patches. |
 | `stream-perf/` | — | — | Runtime incremental streaming highlight, LRU wrap cache, and optional repaint throttle. |
 | `todos/` | `/todos` | `todo` | List above the editor; todo watchdog. |
-| `subagent/` | `/subagents` | `subagent` | Runs a second Pi process. |
+| `subagent/` | `/subagents` | `subagent` | Runs a second Pi process; records its spend with `pi.appendUsage()`. |
 | `servers/` | `/servers` | — | Tracks dev servers on `tool_call` and `agent_settled`. |
 | `permissions/` | `/permissions` | — | Guards `tool_call`. |
 | `web/` | — | `web_search`, `web_fetch` | — |

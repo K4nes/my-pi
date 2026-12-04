@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isProjectCommand, parseLsof, parseNetstat, parseSs } from "../extensions/servers/index.ts";
+import { sumUsage } from "../extensions/footer/index.ts";
 import { readSessionStateFromBranch } from "../extensions/shared/session-state.ts";
 import { resolveToolExpanded, skillFromReadPath, toggleToolDetail, toolDetailOverride } from "../extensions/tool-rows/render.ts";
-import { batchConcurrency } from "../extensions/subagent/runner.ts";
+import { type AgentResult, batchConcurrency, creditUsage, usageRecords } from "../extensions/subagent/runner.ts";
+import { isChatModel } from "../extensions/subagent/ui.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { extractPrintableInput, formatCells } from "../extensions/shared/menu.ts";
+import { isPrintable } from "../extensions/shared/ui.ts";
 
 test("servers: parseSs captures multiple PIDs per socket and ignores unowned LISTEN lines", () => {
 	const ss = [
@@ -113,4 +117,189 @@ test("shared/menu: formatCells distributes width across multiple flex columns wi
 	assert.ok(line.includes("alpha-"));
 	assert.ok(line.includes("beta-"));
 	assert.equal(line.includes("\x1b[0m"), false);
+});
+
+function assistantEntry(usage: Record<string, unknown>, durationMs?: number): SessionEntry {
+	return { type: "message", message: { role: "assistant", usage, durationMs } } as unknown as SessionEntry;
+}
+
+function usageEntry(usage: Record<string, unknown>, kind = "subagent"): SessionEntry {
+	return { type: "usage", kind, provider: "p", model: "m", usage } as unknown as SessionEntry;
+}
+
+test("footer: sumUsage counts assistant, tool-result, appended, and compaction usage", () => {
+	const entries = [
+		assistantEntry({ input: 100, output: 20, cacheRead: 300, cacheWrite: 0, cost: { total: 0.01 } }, 1000),
+		{
+			type: "message",
+			message: {
+				role: "toolResult",
+				usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, cost: { total: 0.005 } },
+			},
+		} as unknown as SessionEntry,
+		usageEntry({ input: 0, output: 0, cacheRead: 1000, cacheWrite: 0, totalTokens: 1000, cost: { total: 0.02 } }),
+		{
+			type: "compaction",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0.003 } },
+		} as unknown as SessionEntry,
+	];
+
+	const usage = sumUsage(entries);
+	assert.ok(Math.abs(usage.cost - 0.038) < 1e-9, `cost ${usage.cost}`);
+	assert.equal(usage.input, 150);
+	assert.equal(usage.output, 30);
+	assert.equal(usage.cacheRead, 1300);
+	assert.equal(usage.cacheWrite, 0);
+	// Cache hit rate comes from assistant turns only, so appended cache-warm usage cannot fake it.
+	assert.equal(usage.cacheHitRate, 75);
+	assert.equal(usage.rate, 20);
+});
+
+test("footer: cache-warm usage entries never set the cache hit badge", () => {
+	const usage = sumUsage([
+		usageEntry({ input: 0, output: 0, cacheRead: 500, cacheWrite: 0, totalTokens: 500, cost: { total: 0.01 } }, "cache_warm"),
+	]);
+	assert.equal(usage.cacheHitRate, undefined);
+	assert.equal(usage.cost, 0.01);
+	assert.equal(usage.cacheRead, 500);
+});
+
+function agentResult(overrides: Partial<AgentResult> = {}): AgentResult {
+	return {
+		agent: "scout",
+		model: "openrouter/foo",
+		task: "t",
+		status: "completed",
+		output: "",
+		error: undefined,
+		toolCalls: 0,
+		usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.25 },
+		durationMs: 1000,
+		exitCode: 0,
+		...overrides,
+	};
+}
+
+test("subagent: usageRecords attributes the child's own provider and model", () => {
+	const [first] = usageRecords(
+		[agentResult({ provider: "anthropic", responseModel: "claude-sonnet-4-5" })],
+		undefined,
+	);
+	assert.equal(first.record.kind, "subagent");
+	assert.equal(first.record.provider, "anthropic");
+	assert.equal(first.record.model, "claude-sonnet-4-5");
+	assert.equal(first.record.note, "scout");
+	assert.equal(first.record.usage.input, 10);
+	assert.equal(first.record.usage.output, 5);
+	assert.equal(first.record.usage.cost.total, 0.25);
+
+	// No message metadata: fall back to the configured provider/model string.
+	const [configured] = usageRecords([agentResult()], undefined);
+	assert.equal(configured.record.provider, "openrouter");
+	assert.equal(configured.record.model, "foo");
+
+	// No configured model either: use the parent's model.
+	const [inherited] = usageRecords([agentResult({ model: undefined })], { provider: "p", model: "m" });
+	assert.equal(inherited.record.provider, "p");
+	assert.equal(inherited.record.model, "m");
+});
+
+test("subagent: usageRecords skips free runs and records with no attribution", () => {
+	const free = agentResult({ usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } });
+	const unattributed = agentResult({ model: undefined });
+	assert.deepEqual(usageRecords([free, unattributed], undefined), []);
+});
+
+test("shared/ui: isPrintable accepts kitty CSI-u and modifyOtherKeys printable keys", () => {
+	assert.equal(isPrintable("k", "k"), true);
+	assert.equal(isPrintable("\x1b[107u", "k"), true);
+	assert.equal(isPrintable("\x1b[97:65;2u", "A"), true);
+	assert.equal(isPrintable("\x1b[27;2;65~", "A"), true);
+	assert.equal(isPrintable("\x1b[32u", " "), true);
+	// Control and navigation keys must not read as text.
+	assert.equal(isPrintable("\x1b[107;5u", "k"), false);
+	assert.equal(isPrintable("\x1b[1;5A", "A"), false);
+	assert.equal(isPrintable("\x1b[A", "A"), false);
+	assert.equal(isPrintable("\x1b[27;5;97~", "a"), false);
+});
+
+test("shared/menu: extractPrintableInput decodes CSI-u text instead of dropping it", () => {
+	assert.equal(extractPrintableInput("\x1b[97u"), "a");
+	assert.equal(extractPrintableInput("\x1b[97:65;2u"), "A");
+	assert.equal(extractPrintableInput("\x1b[27;2;65~"), "A");
+	assert.equal(extractPrintableInput("\x1b[107;5u"), "");
+});
+
+test("footer: branch summary usage counts like compaction usage", () => {
+	const usage = sumUsage([
+		{
+			type: "branch_summary",
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: 0.004 } },
+		} as unknown as SessionEntry,
+	]);
+	assert.equal(usage.cost, 0.004);
+});
+
+test("subagent: usageRecords keeps optional token splits for pi.appendUsage", () => {
+	const [first] = usageRecords(
+		[
+			agentResult({
+				provider: "anthropic",
+				responseModel: "claude-sonnet-4-5",
+				usage: {
+					input: 10,
+					output: 5,
+					cacheRead: 0,
+					cacheWrite: 100,
+					cacheWrite1h: 80,
+					reasoning: 3,
+					imageOutput: 0,
+					cost: 0.25,
+				},
+			}),
+		],
+		undefined,
+	);
+	assert.equal(first.record.usage.cacheWrite1h, 80);
+	assert.equal(first.record.usage.reasoning, 3);
+	assert.equal(first.record.usage.imageOutput, 0);
+});
+
+test("subagent: creditUsage credits every attributed result", () => {
+	const written: string[] = [];
+	const results = [agentResult({ agent: "scout" }), agentResult({ agent: "planner" })];
+	const credited = creditUsage(
+		results,
+		(record) => written.push(`${record.note}:${record.provider}/${record.model}`),
+		undefined,
+	);
+	assert.equal(credited.length, 2);
+	assert.deepEqual(written, ["scout:openrouter/foo", "planner:openrouter/foo"]);
+	assert.deepEqual(
+		credited.map((item) => item.result),
+		results,
+	);
+});
+
+test("subagent: creditUsage stops at the first failure so uncredited results keep tool usage", () => {
+	const written: string[] = [];
+	const results = [agentResult({ agent: "scout" }), agentResult({ agent: "planner" })];
+	const credited = creditUsage(
+		results,
+		(record) => {
+			if (written.length === 1) throw new Error("stale extension runtime");
+			written.push(record.note);
+		},
+		undefined,
+	);
+	assert.equal(credited.length, 1);
+	assert.equal(credited[0]?.result, results[0]);
+	assert.deepEqual(written, ["scout"]);
+});
+
+test("subagent: isChatModel rejects image and classifier models", () => {
+	assert.equal(isChatModel({ type: undefined, provider: "p", id: "m" } as never), true);
+	assert.equal(isChatModel({ type: "chat", provider: "p", id: "m" } as never), true);
+	assert.equal(isChatModel({ type: "image", provider: "p", id: "m" } as never), false);
+	assert.equal(isChatModel({ type: "classifier", provider: "p", id: "m" } as never), false);
 });

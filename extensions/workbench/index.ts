@@ -1,7 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, VERSION } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
-import { basename, join } from "node:path";
+import { homedir } from "node:os";
+import { basename, join, sep } from "node:path";
 import {
 	type Checkpoint,
 	readSessionState,
@@ -401,6 +402,9 @@ async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<voi
 	const promptCount = commands.filter((command) => command.source === "prompt").length;
 	const skillCount = commands.filter((command) => command.source === "skill").length;
 	const gitVersion = await pi.exec("git", ["--version"], { timeout: 5_000 });
+	const sessionDir = ctx.sessionManager.getSessionDir();
+	const home = homedir();
+	const shownDir = sessionDir === home || sessionDir.startsWith(`${home}${sep}`) ? `~${sessionDir.slice(home.length)}` : sessionDir;
 
 	const mark = (ok: boolean) => (ok ? theme.fg("success", "✓") : theme.fg("warning", "!"));
 	const infoMark = theme.fg("dim", "–");
@@ -420,6 +424,7 @@ async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<voi
 		`${skillCount > 0 ? mark(true) : infoMark} skills ${theme.fg(skillCount > 0 ? "muted" : "dim", `${skillCount} loaded`)}`,
 		`${mark(providerCount > 0)} providers ${theme.fg("muted", providerCount > 0 ? `${providerCount} provider(s) · ${availableModels.length} model(s)` : "none — run /login")}`,
 		`${mark(gitVersion.code === 0)} git ${theme.fg("muted", gitVersion.stdout.trim() || "missing")}`,
+		`${infoMark} sessions ${theme.fg("dim", shownDir)}`,
 		"",
 		`${theme.fg("muted", "mode")} ${session.permissionMode} · ${theme.fg("muted", "tasks")} ${session.todos.length}`,
 	];

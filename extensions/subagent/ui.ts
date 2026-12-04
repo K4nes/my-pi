@@ -1,3 +1,5 @@
+import type { AnyModel } from "@earendil-works/pi-ai";
+import { isModelType } from "@earendil-works/pi-ai/models";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { FilterList, MenuPanel, type MenuItem } from "../shared/menu.ts";
 import {
@@ -12,12 +14,17 @@ import {
 
 const PINNED_CHOICES = new Set(["Inherit from parent", "Custom model…", "Back"]);
 
+export function isChatModel(model: AnyModel): boolean {
+	return isModelType(model, "chat");
+}
+
 function modelChoices(ctx: ExtensionContext): string[] {
 	const available =
 		ctx.scopedModels.length > 0
 			? ctx.scopedModels.map((entry) => entry.model)
 			: ctx.modelRegistry.getAvailable();
-	const models = available.length > 0 ? available : ctx.modelRegistry.getAll();
+	// Mixed lists include image and classifier models that cannot run an agent.
+	const models = (available.length > 0 ? available : ctx.modelRegistry.getAll()).filter(isChatModel);
 	return [...new Set(models.map((model) => `${model.provider}/${model.id}`))].sort();
 }
 

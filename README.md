@@ -1,6 +1,6 @@
 # my-pi
 
-Makes Pi 1.7.0 look better: a startup panel, a status footer, one-line tool
+Makes Pi 1.8.0 look better: a startup panel, a status footer, one-line tool
 rows, and a dark theme.
 
 It also adds a task list, subagents, and a few small helpers.
@@ -42,7 +42,7 @@ A run shows one line per tool call, then the answer:
 
 ## Requirements
 
-- Pi 1.7.0
+- Pi 1.8.0
 - A terminal with true color
 - `git`
 
