@@ -3,7 +3,8 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type { Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type AgentName, loadConfigs, maxConcurrency, PROFILES, type Profile } from "./config.ts";
+import { type AgentName, loadConfigs, maxConcurrency, type Profile } from "./config.ts";
+import { loadAgents } from "./registry.ts";
 
 export interface Usage {
 	input: number;
@@ -276,11 +277,37 @@ export async function prepareTask(
 ): Promise<{ ok: true; task: PreparedTask } | { ok: false; result: AgentResult }> {
 	// Always read latest config from disk so edits in other sessions take effect immediately.
 	const configs = loadConfigs();
-	const profile = PROFILES[request.agent];
+	const definition = loadAgents().agents.find((agent) => agent.name === request.agent);
+	if (!definition) {
+		return {
+			ok: false,
+			result: {
+				agent: request.agent,
+				model: undefined,
+				task: request.task,
+				status: "failed",
+				output: "",
+				error: `Unknown subagent: ${request.agent}. Run /subagents or /reload.`,
+				toolCalls: 0,
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+				durationMs: 0,
+				exitCode: null,
+			},
+		};
+	}
+	const profile: Profile = {
+		description: definition.description,
+		tools: definition.tools,
+		writes: definition.writes,
+		systemPrompt: definition.body,
+	};
 	const config = configs[request.agent];
 	const cwd = ctx.cwd;
-	const model = config?.model?.trim() || (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
-	const configuredThinking = config?.thinking?.trim();
+	const model =
+		config?.model?.trim() ||
+		definition.model?.trim() ||
+		(ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+	const configuredThinking = config?.thinking?.trim() || definition.thinking?.trim();
 	const thinking =
 		configuredThinking && configuredThinking !== "inherit" ? configuredThinking : pi.getThinkingLevel();
 	const extraPrompt = config?.prompt?.trim();
@@ -322,7 +349,7 @@ export async function prepareTask(
 	onProgress?.(snapshot("running"));
 
 	let prompt = buildPrompt(profile, request, cwd);
-	if (request.agent === "reviewer") {
+	if (definition.diff) {
 		try {
 			prompt = `Working tree snapshot:\n${await workingTreeDiff(pi, ctx, signal)}\n\n${prompt}`;
 		} catch (error) {
@@ -602,6 +629,7 @@ export function creditUsage(
  * readers never observe half-written files.
  */
 export function batchConcurrency(requests: TaskRequest[], cap = maxConcurrency()): number {
-	const hasWriter = requests.some((request) => PROFILES[request.agent].writes);
+	const known = new Map(loadAgents().agents.map((agent) => [agent.name, agent]));
+	const hasWriter = requests.some((request) => known.get(request.agent)?.writes ?? true);
 	return hasWriter ? 1 : Math.min(cap, requests.length);
 }

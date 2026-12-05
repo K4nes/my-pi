@@ -28,7 +28,7 @@ A run shows one line per tool call, then the answer:
 | Status footer | `footer/` | Two lines under the editor: speed, tasks, branch, folder, model, cost, context use, cache hit. |
 | Tool rows | `tool-rows/` | One line per tool call. Click a line to open its output. |
 | Tasks | `todos/` | A `todo` tool, a live list, and `/todos`. The list clears itself when all items are done. |
-| Subagents | `subagent/` | One task per agent, blocking by default. `mode: "async"` runs delegates in-process with a dependency graph, live status, and a concurrency cap set in `/subagents`. |
+| Subagents | `subagent/` | Built-ins plus your own agents from `~/.pi/agent/agents/*.md`, managed in `/subagents`. Blocking by default; `mode: "async"` runs delegates in-process with a dependency graph, live status, and a concurrency cap. |
 | Servers | `servers/` | `/servers` shows and stops local dev servers. |
 | Permissions | `permissions/` | `/permissions full`, `ask`, `auto`, or `strict`. |
 | Web | `web/` | `web_search` and `web_fetch`. |

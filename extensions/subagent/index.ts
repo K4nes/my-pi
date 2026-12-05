@@ -2,7 +2,8 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { AGENT_NAMES, maxConcurrency } from "./config.ts";
+import { maxConcurrency } from "./config.ts";
+import { loadAgents } from "./registry.ts";
 import { AsyncBatch, type AsyncTaskSpec } from "./async.ts";
 import { createInProcessLaunch } from "./inprocess.ts";
 import { ResultMailbox } from "./mailbox.ts";
@@ -20,8 +21,12 @@ import {
 } from "./runner.ts";
 import { configureSubagents } from "./ui.ts";
 
+function agentNames(): string[] {
+	return loadAgents().agents.map((agent) => agent.name);
+}
+
 const TaskParams = Type.Object({
-	agent: StringEnum(AGENT_NAMES),
+	agent: StringEnum(agentNames()),
 	task: Type.String({ description: "Self-contained task for the subagent" }),
 	context: Type.Optional(Type.String({ description: "Extra parent context, decisions, or constraints" })),
 	id: Type.Optional(Type.String({ description: "Task id, required in async mode and used by dependsOn" })),
@@ -31,7 +36,7 @@ const TaskParams = Type.Object({
 });
 
 const SubagentParams = Type.Object({
-	agent: Type.Optional(StringEnum(AGENT_NAMES, { description: "Agent for single mode" })),
+	agent: Type.Optional(StringEnum(agentNames(), { description: "Agent for single mode" })),
 	task: Type.Optional(Type.String({ description: "Task for single mode" })),
 	context: Type.Optional(Type.String({ description: "Extra context for single mode" })),
 	tasks: Type.Optional(

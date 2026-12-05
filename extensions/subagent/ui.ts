@@ -3,7 +3,6 @@ import { isModelType } from "@earendil-works/pi-ai/models";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { FilterList, MenuPanel, type MenuItem } from "../shared/menu.ts";
 import {
-	AGENT_NAMES,
 	type AgentConfig,
 	type AgentConfigs,
 	type AgentName,
@@ -15,6 +14,13 @@ import {
 	setMaxConcurrency,
 	THINKING_LEVELS,
 } from "./config.ts";
+import {
+	type AgentDefinition,
+	agentsDir,
+	deleteAgentDefinition,
+	loadAgentRegistry,
+	writeAgentDefinition,
+} from "./registry.ts";
 
 const PINNED_CHOICES = new Set(["Inherit from parent", "Custom model…", "Back"]);
 
@@ -100,24 +106,27 @@ async function choosePrompt(configs: AgentConfigs, agent: AgentName, ctx: Extens
 	setAgentConfig(configs, agent, next, ctx);
 }
 
-async function showMainPanel(configs: AgentConfigs, ctx: ExtensionContext): Promise<string | undefined> {
+async function showMainPanel(
+	agents: AgentDefinition[],
+	configs: AgentConfigs,
+	ctx: ExtensionContext,
+): Promise<string | undefined> {
 	return ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
-		const items: MenuItem[] = AGENT_NAMES.map((agent) => {
-			const config = configs[agent];
-			const configured = Boolean(config?.model || config?.thinking || config?.prompt);
+		const items: MenuItem[] = agents.map((agent) => {
+			const config = configs[agent.name];
+			const configured = Boolean(config?.model || config?.thinking || config?.prompt || agent.model);
 			const marker = theme.fg(configured ? "accent" : "dim", configured ? "◆" : "◇");
-			const name = theme.fg(configured ? "accent" : "muted", agent);
-			const model = theme.fg(config?.model ? "text" : "dim", config?.model ?? "inherit");
-			const thinking = theme.fg(config?.thinking ? "text" : "dim", config?.thinking ?? "inherit");
+			const source = agent.source === "builtin" ? "" : ` ${theme.fg("dim", agent.source)}`;
+			const name = theme.fg(configured ? "accent" : "muted", agent.name);
+			const model = theme.fg(config?.model || agent.model ? "text" : "dim", config?.model ?? agent.model ?? "inherit");
+			const thinking = theme.fg(
+				config?.thinking || agent.thinking ? "text" : "dim",
+				config?.thinking ?? agent.thinking ?? "inherit",
+			);
 			const prompt = config?.prompt?.trim() ? `${config.prompt.trim().length} chars` : "default";
 			return {
-				value: `agent:${agent}`,
-				cells: [
-					`${marker} ${name}`,
-					model,
-					thinking,
-					theme.fg(config?.prompt?.trim() ? "accent" : "dim", prompt),
-				],
+				value: `agent:${agent.name}`,
+				cells: [`${marker} ${name}${source}`, model, thinking, theme.fg(config?.prompt?.trim() ? "accent" : "dim", prompt)],
 			};
 		});
 		return new MenuPanel(
@@ -125,11 +134,13 @@ async function showMainPanel(configs: AgentConfigs, ctx: ExtensionContext): Prom
 			theme,
 			{
 				title: "Subagent settings",
-				subtitle: "Settings: ~/.pi/agent/pi-dev-subagents.json",
+				subtitle: "Settings: ~/.pi/agent/pi-dev-subagents.json · Agents: ~/.pi/agent/agents",
 				headers: ["Agent", "Model", "Thinking", "Prompt"].map((header) => theme.fg("dim", header)),
-				widths: [10, 0, 9, 8],
+				widths: [14, 0, 9, 8],
 				items,
 				actions: [
+					{ value: "newAgent", label: theme.fg("success", "+ New agent") },
+					{ value: "deleteAgent", label: theme.fg("warning", "− Delete agent") },
 					{ value: "concurrency", label: theme.fg("accent", `⇅ Concurrency: ${maxConcurrency()}`) },
 					{ value: "resetAll", label: theme.fg("warning", "↺ Reset all settings") },
 					{ value: "done", label: theme.fg("success", "✓ Done") },
@@ -138,6 +149,57 @@ async function showMainPanel(configs: AgentConfigs, ctx: ExtensionContext): Prom
 			done,
 		);
 	});
+}
+
+const TOOL_PRESETS: Array<{ label: string; tools: AgentDefinition["tools"]; writes: boolean }> = [
+	{ label: "read-only: read, grep, find, ls", tools: ["read", "grep", "find", "ls"], writes: false },
+	{ label: "full access: read, bash, edit, write, grep, find, ls", tools: ["read", "bash", "edit", "write", "grep", "find", "ls"], writes: true },
+];
+
+async function newAgent(ctx: ExtensionContext): Promise<string | undefined> {
+	const name = (await ctx.ui.input("Agent name", "lowercase, dashes only"))?.trim();
+	if (!name) return undefined;
+	const description = (await ctx.ui.input("One-line description", "what this agent is for"))?.trim();
+	if (!description) return undefined;
+	const preset = await ctx.ui.select("Tools", TOOL_PRESETS.map((preset) => preset.label));
+	const tools = TOOL_PRESETS.find((entry) => entry.label === preset);
+	if (!tools) return undefined;
+	const body = await ctx.ui.editor("System prompt", "You are ...");
+	if (!body?.trim()) return undefined;
+	try {
+		writeAgentDefinition(agentsDir(), {
+			name,
+			description,
+			tools: [...tools.tools],
+			writes: tools.writes,
+			diff: false,
+			body: body.trim(),
+			source: "user",
+		});
+		ctx.ui.notify(`Created agent ${name}. Run /reload to use it in the tool schema.`, "info");
+		return name;
+	} catch (error) {
+		ctx.ui.notify(`Could not create ${name}: ${error instanceof Error ? error.message : String(error)}`, "error");
+		return undefined;
+	}
+}
+
+async function deleteAgent(agents: AgentDefinition[], ctx: ExtensionContext): Promise<void> {
+	const removable = agents.filter((agent) => agent.source === "user");
+	if (removable.length === 0) {
+		ctx.ui.notify("No user agents to delete. Built-ins cannot be removed.", "info");
+		return;
+	}
+	const picked = await ctx.ui.select("Delete which agent?", removable.map((agent) => agent.name));
+	if (!picked) return;
+	const ok = await ctx.ui.confirm(`Delete ${picked}?`, "This removes the agent file only.");
+	if (!ok) return;
+	try {
+		deleteAgentDefinition(agentsDir(), picked);
+		ctx.ui.notify(`Deleted ${picked}. Run /reload to drop it from the tool schema.`, "info");
+	} catch (error) {
+		ctx.ui.notify(`Could not delete ${picked}: ${error instanceof Error ? error.message : String(error)}`, "error");
+	}
 }
 
 async function showAgentPanel(
@@ -205,8 +267,14 @@ async function configureAgent(configs: AgentConfigs, agent: AgentName, ctx: Exte
 export async function configureSubagents(ctx: ExtensionContext): Promise<void> {
 	let configs = loadConfigs();
 	while (true) {
-		const choice = await showMainPanel(configs, ctx);
+		const { agents, warnings } = loadAgentRegistry(agentsDir());
+		if (warnings.length > 0) ctx.ui.notify(`Subagent registry: ${warnings[0]}`, "warning");
+		const choice = await showMainPanel(agents, configs, ctx);
 		if (!choice || choice === "done") return;
+		if (choice === "newAgent") {
+			await newAgent(ctx);
+			continue;
+		}
 		if (choice === "concurrency") {
 			const picked = await ctx.ui.select(
 				"How many subagents may run at once?",
@@ -233,8 +301,9 @@ export async function configureSubagents(ctx: ExtensionContext): Promise<void> {
 			continue;
 		}
 		if (choice.startsWith("agent:")) {
-			const agent = choice.slice("agent:".length) as AgentName;
-			if (AGENT_NAMES.includes(agent)) await configureAgent(configs, agent, ctx);
+			const agent = choice.slice("agent:".length);
+			if (agents.some((entry) => entry.name === agent)) await configureAgent(configs, agent, ctx);
 		}
+		if (choice === "deleteAgent") await deleteAgent(agents, ctx);
 	}
 }

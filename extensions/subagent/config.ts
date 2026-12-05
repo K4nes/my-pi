@@ -5,7 +5,7 @@ import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 
 export const AGENT_NAMES = ["scout", "planner", "worker", "reviewer"] as const;
-export type AgentName = (typeof AGENT_NAMES)[number];
+export type AgentName = string;
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -23,7 +23,9 @@ const SubagentConfigSchema = Type.Object({
 });
 
 export type AgentConfig = Static<typeof AgentConfigSchema>;
-export type AgentConfigs = Partial<Record<AgentName, AgentConfig>>;
+export type AgentConfigs = Record<string, AgentConfig>;
+
+const ConfigMapSchema = Type.Record(Type.String(), AgentConfigSchema);
 
 export interface Profile {
 	description: string;
@@ -102,7 +104,10 @@ export function setMaxConcurrency(value: Concurrency): void {
 export function loadConfigs(): AgentConfigs {
 	try {
 		const parsed = JSON.parse(readFileSync(configPath(), "utf8")) as unknown;
-		return Value.Check(SubagentConfigSchema, parsed) ? (parsed as AgentConfigs) : {};
+		if (Value.Check(ConfigMapSchema, parsed)) return parsed as AgentConfigs;
+		// Older files used the fixed four-agent shape; keep them working.
+		if (Value.Check(SubagentConfigSchema, parsed)) return parsed as AgentConfigs;
+		return {};
 	} catch {
 		return {};
 	}
