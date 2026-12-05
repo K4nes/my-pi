@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type { Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { type AgentConfig, type AgentName, loadConfigs, PROFILES, type Profile } from "./config.ts";
+import { type AgentName, loadConfigs, maxConcurrency, PROFILES, type Profile } from "./config.ts";
 
 export interface Usage {
 	input: number;
@@ -34,9 +34,16 @@ export interface AgentResult {
 	exitCode: number | null;
 }
 
+export interface AsyncDetails {
+	id: string;
+	agent: string;
+}
+
 export interface SubagentDetails {
 	results: AgentResult[];
 	isError: boolean;
+	/** Present when the call dispatched async work instead of waiting for it. */
+	async?: AsyncDetails[];
 }
 
 export interface TaskRequest {
@@ -50,7 +57,7 @@ export function clip(text: string, limit: number): string {
 	return `${text.slice(0, limit)}\n\n[truncated ${text.length - limit} chars]`;
 }
 
-function invocation(args: string[]): { command: string; args: string[] } {
+export function invocation(args: string[]): { command: string; args: string[] } {
 	const script = process.argv[1];
 	const virtual =
 		!script ||
@@ -69,16 +76,12 @@ function invocation(args: string[]): { command: string; args: string[] } {
  * stdin rather than passed in argv to avoid `E2BIG` on large diffs and leaking
  * repository contents into `ps` output.
  */
-function childArgs(
-	pi: ExtensionAPI,
-	ctx: ExtensionContext,
+export function childArgs(
 	profile: Profile,
-	config: AgentConfig | undefined,
+	systemPrompt: string,
+	model: string | undefined,
+	thinking: string | undefined,
 ): string[] {
-	const extraPrompt = config?.prompt?.trim();
-	const systemPrompt = extraPrompt
-		? `${profile.systemPrompt}\n\nAdditional instructions from the parent:\n${extraPrompt}`
-		: profile.systemPrompt;
 	const args = [
 		"--mode",
 		"json",
@@ -93,17 +96,12 @@ function childArgs(
 		"--append-system-prompt",
 		systemPrompt,
 	];
-	const configuredModel = config?.model?.trim();
-	if (configuredModel) args.push("--model", configuredModel);
-	else if (ctx.model) args.push("--model", `${ctx.model.provider}/${ctx.model.id}`);
-	const configuredThinking = config?.thinking?.trim();
-	const thinking =
-		configuredThinking && configuredThinking !== "inherit" ? configuredThinking : pi.getThinkingLevel();
+	if (model) args.push("--model", model);
 	if (thinking) args.push("--thinking", thinking);
 	return args;
 }
 
-function buildPrompt(profile: Profile, request: TaskRequest, cwd: string): string {
+export function buildPrompt(profile: Profile, request: TaskRequest, cwd: string): string {
 	const sections = [
 		`You are the "${request.agent}" subagent working in ${cwd}.`,
 		request.context ? `Parent context:\n${request.context}` : "",
@@ -154,7 +152,7 @@ async function workingTreeDiff(
 	return body ? clip(body, 30_000) : "(working tree is clean)";
 }
 
-interface PartialState {
+export interface PartialState {
 	text: string;
 	toolCalls: number;
 	lastTool: string | undefined;
@@ -165,7 +163,7 @@ interface PartialState {
 	error: string | undefined;
 }
 
-function parseEventLine(line: string, result: PartialState): boolean {
+export function parseEventLine(line: string, result: PartialState): boolean {
 	if (!line.trim()) return false;
 	let event: unknown;
 	try {
@@ -232,7 +230,7 @@ function parseEventLine(line: string, result: PartialState): boolean {
 	return true;
 }
 
-function killProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
+export function killProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
 	if (proc.exitCode !== null || proc.signalCode !== null) return;
 	const pid = proc.pid;
 	if (pid && process.platform !== "win32") {
@@ -251,18 +249,44 @@ function killProcessTree(proc: ChildProcess, signal: NodeJS.Signals): void {
 	}
 }
 
-export async function runTask(
+export interface PreparedTask {
+	request: TaskRequest;
+	profile: Profile;
+	cwd: string;
+	model: string | undefined;
+	thinking: string;
+	systemPrompt: string;
+	args: string[];
+	prompt: string;
+	started: number;
+	partial: PartialState;
+	snapshot: (status: AgentResult["status"], error?: string, exitCode?: number | null, output?: string) => AgentResult;
+}
+
+/**
+ * Resolve one task against the profiles, the per-agent config, and the working tree.
+ * Shared by the blocking `runTask` path and the in-process async path.
+ */
+export async function prepareTask(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	request: TaskRequest,
 	signal: AbortSignal | undefined,
 	onProgress?: (snapshot: AgentResult) => void,
-): Promise<AgentResult> {
+): Promise<{ ok: true; task: PreparedTask } | { ok: false; result: AgentResult }> {
 	// Always read latest config from disk so edits in other sessions take effect immediately.
 	const configs = loadConfigs();
 	const profile = PROFILES[request.agent];
 	const config = configs[request.agent];
+	const cwd = ctx.cwd;
 	const model = config?.model?.trim() || (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+	const configuredThinking = config?.thinking?.trim();
+	const thinking =
+		configuredThinking && configuredThinking !== "inherit" ? configuredThinking : pi.getThinkingLevel();
+	const extraPrompt = config?.prompt?.trim();
+	const systemPrompt = extraPrompt
+		? `${profile.systemPrompt}\n\nAdditional instructions from the parent:\n${extraPrompt}`
+		: profile.systemPrompt;
 	const started = Date.now();
 	const partial: PartialState = {
 		text: "",
@@ -294,23 +318,55 @@ export async function runTask(
 		exitCode,
 	});
 
-	if (signal?.aborted) return snapshot("aborted", "Subagent was aborted before starting.");
+	if (signal?.aborted) return { ok: false, result: snapshot("aborted", "Subagent was aborted before starting.") };
 	onProgress?.(snapshot("running"));
 
-	let prompt = buildPrompt(profile, request, ctx.cwd);
+	let prompt = buildPrompt(profile, request, cwd);
 	if (request.agent === "reviewer") {
 		try {
 			prompt = `Working tree snapshot:\n${await workingTreeDiff(pi, ctx, signal)}\n\n${prompt}`;
 		} catch (error) {
-			return snapshot(
-				"failed",
-				`Could not capture the working-tree diff: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			return {
+				ok: false,
+				result: snapshot(
+					"failed",
+					`Could not capture the working-tree diff: ${error instanceof Error ? error.message : String(error)}`,
+				),
+			};
 		}
-		if (signal?.aborted) return snapshot("aborted", "Subagent was aborted before starting.");
+		if (signal?.aborted) {
+			return { ok: false, result: snapshot("aborted", "Subagent was aborted before starting.") };
+		}
 	}
 
-	const args = childArgs(pi, ctx, profile, config);
+	return {
+		ok: true,
+		task: {
+			request,
+			profile,
+			cwd,
+			model,
+			thinking,
+			systemPrompt,
+			args: childArgs(profile, systemPrompt, model, thinking),
+			prompt,
+			started,
+			partial,
+			snapshot,
+		},
+	};
+}
+
+export async function runTask(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	request: TaskRequest,
+	signal: AbortSignal | undefined,
+	onProgress?: (snapshot: AgentResult) => void,
+): Promise<AgentResult> {
+	const prepared = await prepareTask(pi, ctx, request, signal, onProgress);
+	if (!prepared.ok) return prepared.result;
+	const { cwd, args, prompt, partial, snapshot } = prepared.task;
 	const child = invocation(args);
 	const controller = new AbortController();
 	let timedOut = false;
@@ -545,7 +601,7 @@ export function creditUsage(
  * parallel, while any batch containing a writer (`worker`) serializes so
  * readers never observe half-written files.
  */
-export function batchConcurrency(requests: TaskRequest[]): number {
+export function batchConcurrency(requests: TaskRequest[], cap = maxConcurrency()): number {
 	const hasWriter = requests.some((request) => PROFILES[request.agent].writes);
-	return hasWriter ? 1 : Math.min(4, requests.length);
+	return hasWriter ? 1 : Math.min(cap, requests.length);
 }

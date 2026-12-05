@@ -7,8 +7,12 @@ import {
 	type AgentConfig,
 	type AgentConfigs,
 	type AgentName,
+	CONCURRENCY_CHOICES,
 	loadConfigs,
+	maxConcurrency,
+	parseConcurrency,
 	saveConfigs,
+	setMaxConcurrency,
 	THINKING_LEVELS,
 } from "./config.ts";
 
@@ -126,6 +130,7 @@ async function showMainPanel(configs: AgentConfigs, ctx: ExtensionContext): Prom
 				widths: [10, 0, 9, 8],
 				items,
 				actions: [
+					{ value: "concurrency", label: theme.fg("accent", `⇅ Concurrency: ${maxConcurrency()}`) },
 					{ value: "resetAll", label: theme.fg("warning", "↺ Reset all settings") },
 					{ value: "done", label: theme.fg("success", "✓ Done") },
 				],
@@ -202,6 +207,21 @@ export async function configureSubagents(ctx: ExtensionContext): Promise<void> {
 	while (true) {
 		const choice = await showMainPanel(configs, ctx);
 		if (!choice || choice === "done") return;
+		if (choice === "concurrency") {
+			const picked = await ctx.ui.select(
+				"How many subagents may run at once?",
+				CONCURRENCY_CHOICES.map((value) => `${value} at once`),
+			);
+			const value = parseConcurrency(picked?.split(" ")[0]);
+			if (!value) continue;
+			try {
+				setMaxConcurrency(value);
+				ctx.ui.notify(`Subagent concurrency cap set to ${value}.`, "info");
+			} catch (error) {
+				ctx.ui.notify(`Could not save the cap: ${error instanceof Error ? error.message : String(error)}`, "error");
+			}
+			continue;
+		}
 		if (choice === "resetAll") {
 			const ok = await ctx.ui.confirm(
 				"Reset subagent settings?",

@@ -2,7 +2,11 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { AGENT_NAMES } from "./config.ts";
+import { AGENT_NAMES, maxConcurrency } from "./config.ts";
+import { AsyncBatch, type AsyncTaskSpec } from "./async.ts";
+import { createInProcessLaunch } from "./inprocess.ts";
+import { ResultMailbox } from "./mailbox.ts";
+import { SubagentStatus } from "./status.ts";
 import {
 	aggregateUsage,
 	type AgentResult,
@@ -12,7 +16,6 @@ import {
 	runPool,
 	runTask,
 	type SubagentDetails,
-	type TaskRequest,
 	creditUsage,
 } from "./runner.ts";
 import { configureSubagents } from "./ui.ts";
@@ -21,14 +24,48 @@ const TaskParams = Type.Object({
 	agent: StringEnum(AGENT_NAMES),
 	task: Type.String({ description: "Self-contained task for the subagent" }),
 	context: Type.Optional(Type.String({ description: "Extra parent context, decisions, or constraints" })),
+	id: Type.Optional(Type.String({ description: "Task id, required in async mode and used by dependsOn" })),
+	dependsOn: Type.Optional(
+		Type.Array(Type.String(), { description: "Ids that must settle before this task starts (async mode)" }),
+	),
 });
 
 const SubagentParams = Type.Object({
 	agent: Type.Optional(StringEnum(AGENT_NAMES, { description: "Agent for single mode" })),
 	task: Type.Optional(Type.String({ description: "Task for single mode" })),
 	context: Type.Optional(Type.String({ description: "Extra context for single mode" })),
-	tasks: Type.Optional(Type.Array(TaskParams, { description: "Independent tasks for parallel mode", maxItems: 4 })),
+	tasks: Type.Optional(
+		Type.Array(TaskParams, {
+			description: `Independent tasks; at most ${maxConcurrency()} run at once`,
+			maxItems: maxConcurrency(),
+		}),
+	),
+	mode: Type.Optional(
+		StringEnum(["sync", "async"], {
+			description: "sync (default) returns results; async returns handles at once and wakes the chat on each settlement",
+		}),
+	),
 });
+
+function toSpec(item: {
+	agent?: unknown;
+	task?: unknown;
+	context?: unknown;
+	id?: unknown;
+	dependsOn?: unknown;
+}): AsyncTaskSpec | undefined {
+	if (typeof item.agent !== "string" || typeof item.task !== "string") return undefined;
+	const dependsOn = Array.isArray(item.dependsOn)
+		? item.dependsOn.filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+		: undefined;
+	return {
+		id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : `task-${Math.random().toString(36).slice(2, 7)}`,
+		...(dependsOn?.length ? { dependsOn } : {}),
+		agent: item.agent as AsyncTaskSpec["agent"],
+		task: item.task,
+		...(typeof item.context === "string" ? { context: item.context } : {}),
+	};
+}
 
 export default function subagent(pi: ExtensionAPI): void {
 	pi.registerTool({
@@ -39,7 +76,8 @@ export default function subagent(pi: ExtensionAPI): void {
 		promptSnippet: "Delegate isolated research, planning, implementation, review, or tests",
 		promptGuidelines: [
 			"Use subagent when a task is self-contained and would flood the main context, such as broad code scouting, an independent review, or parallel read-only research.",
-			"For parallel work use tasks[]; up to four read-only tasks run in parallel, while batches with a worker run sequentially to avoid file races.",
+			`Set mode "async" to keep working while delegates run: handles return at once, dependsOn orders tasks, and settlements arrive as messages. At most ${maxConcurrency()} run at once.`,
+			`For parallel work use tasks[]; up to ${maxConcurrency()} read-only tasks run in parallel, while batches with a worker run sequentially to avoid file races. Change the cap in /subagents.`,
 			"Give each subagent concrete paths, constraints, and the exact output you need; it cannot see this conversation.",
 			"When a planner returns, give its plan to a worker: pass agent \"worker\" with the plan text in the task, instead of planning again.",
 			"Do not delegate a trivial edit, a question the parent can answer directly, or a task that needs interactive user decisions.",
@@ -56,6 +94,71 @@ export default function subagent(pi: ExtensionAPI): void {
 					content: [{ type: "text", text: "Error: provide agent+task or tasks[]." }],
 					details: { results: [], isError: true } satisfies SubagentDetails,
 					isError: true,
+				};
+			}
+
+			if (params.mode === "async") {
+				if (!params.tasks?.length) {
+					return {
+						content: [{ type: "text", text: "Error: async mode needs tasks[] with ids." }],
+						details: { results: [], isError: true } satisfies SubagentDetails,
+						isError: true,
+					};
+				}
+				const launch = createInProcessLaunch(pi, ctx);
+				const status = new SubagentStatus(ctx.ui);
+				const mailbox = new ResultMailbox((message) => {
+					pi.sendMessage(
+						{ customType: "subagent-async", content: message, display: true },
+						{ triggerTurn: true },
+					);
+				});
+				const batch = new AsyncBatch(
+					requests,
+					(spec, batchSignal) => launch(spec, batchSignal),
+					(run) => {
+						try {
+							if (typeof pi.appendUsage === "function") {
+								creditUsage(
+									[run.result],
+									(record) => pi.appendUsage(record),
+									ctx.model ? { provider: ctx.model.provider, model: ctx.model.id } : undefined,
+								);
+							}
+						} catch {
+							// A stale runtime must not swallow the completion message.
+						}
+						mailbox.push({ spec: run.spec, result: run.result });
+					},
+					maxConcurrency(),
+					(tasks) => status.render(tasks),
+				);
+				let handles;
+				try {
+					handles = batch.start();
+				} catch (error) {
+					status.clear();
+					return {
+						content: [{ type: "text", text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
+						details: { results: [], isError: true } satisfies SubagentDetails,
+						isError: true,
+					};
+				}
+				return {
+					content: [
+						{
+							type: "text",
+							text: [
+								`Started ${handles.length} delegate(s) with concurrency ${maxConcurrency()}. Each settlement arrives as a message titled with its id; do not poll.`,
+								...handles.map((handle) => `- ${handle.id} · ${handle.agent}`),
+							].join("\n"),
+						},
+					],
+					details: {
+						results: [],
+						isError: false,
+						async: handles.map((handle) => ({ id: handle.id, agent: handle.agent })),
+					} satisfies SubagentDetails,
 				};
 			}
 
