@@ -140,7 +140,6 @@ async function showMainPanel(
 				items,
 				actions: [
 					{ value: "newAgent", label: theme.fg("success", "+ New agent") },
-					{ value: "deleteAgent", label: theme.fg("warning", "− Delete agent") },
 					{ value: "concurrency", label: theme.fg("accent", `⇅ Concurrency: ${maxConcurrency()}`) },
 					{ value: "resetAll", label: theme.fg("warning", "↺ Reset all settings") },
 					{ value: "done", label: theme.fg("success", "✓ Done") },
@@ -184,28 +183,11 @@ async function newAgent(ctx: ExtensionContext): Promise<string | undefined> {
 	}
 }
 
-async function deleteAgent(agents: AgentDefinition[], ctx: ExtensionContext): Promise<void> {
-	const removable = agents.filter((agent) => agent.source === "user");
-	if (removable.length === 0) {
-		ctx.ui.notify("No user agents to delete. Built-ins cannot be removed.", "info");
-		return;
-	}
-	const picked = await ctx.ui.select("Delete which agent?", removable.map((agent) => agent.name));
-	if (!picked) return;
-	const ok = await ctx.ui.confirm(`Delete ${picked}?`, "This removes the agent file only.");
-	if (!ok) return;
-	try {
-		deleteAgentDefinition(agentsDir(), picked);
-		ctx.ui.notify(`Deleted ${picked}. Run /reload to drop it from the tool schema.`, "info");
-	} catch (error) {
-		ctx.ui.notify(`Could not delete ${picked}: ${error instanceof Error ? error.message : String(error)}`, "error");
-	}
-}
-
 async function showAgentPanel(
 	configs: AgentConfigs,
 	agent: AgentName,
 	ctx: ExtensionContext,
+	definition: AgentDefinition,
 ): Promise<string | undefined> {
 	return ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
 		const config = configs[agent] ?? {};
@@ -242,6 +224,9 @@ async function showAgentPanel(
 				items,
 				actions: [
 					{ value: "resetAgent", label: theme.fg("warning", `↺ Reset ${agent}`) },
+					...(definition.source === "user"
+						? [{ value: "delete", label: theme.fg("error", `⌫ Delete agent ${agent}`) }]
+						: []),
 					{ value: "back", label: theme.fg("muted", "← Back") },
 				],
 			},
@@ -250,10 +235,31 @@ async function showAgentPanel(
 	});
 }
 
-async function configureAgent(configs: AgentConfigs, agent: AgentName, ctx: ExtensionContext): Promise<void> {
+async function configureAgent(
+	configs: AgentConfigs,
+	agent: AgentName,
+	ctx: ExtensionContext,
+	definition: AgentDefinition,
+): Promise<void> {
 	while (true) {
-		const choice = await showAgentPanel(configs, agent, ctx);
+		const choice = await showAgentPanel(configs, agent, ctx, definition);
 		if (!choice || choice === "back") return;
+		if (choice === "delete") {
+			const ok = await ctx.ui.confirm(`Delete agent ${agent}?`, `Removes ${agentsDir()}/${agent}.md.`);
+			if (!ok) continue;
+			try {
+				deleteAgentDefinition(agentsDir(), agent);
+				delete configs[agent];
+				saveConfigs(configs, ctx);
+				ctx.ui.notify(`Deleted ${agent}. Run /reload to drop it from the tool schema.`, "info");
+			} catch (error) {
+				ctx.ui.notify(
+					`Could not delete ${agent}: ${error instanceof Error ? error.message : String(error)}`,
+					"error",
+				);
+			}
+			return;
+		}
 		if (choice === "model") await chooseModel(configs, agent, ctx);
 		else if (choice === "thinking") await chooseThinking(configs, agent, ctx);
 		else if (choice === "prompt") await choosePrompt(configs, agent, ctx);
@@ -302,8 +308,8 @@ export async function configureSubagents(ctx: ExtensionContext): Promise<void> {
 		}
 		if (choice.startsWith("agent:")) {
 			const agent = choice.slice("agent:".length);
-			if (agents.some((entry) => entry.name === agent)) await configureAgent(configs, agent, ctx);
+			const definition = agents.find((entry) => entry.name === agent);
+			if (definition) await configureAgent(configs, agent, ctx, definition);
 		}
-		if (choice === "deleteAgent") await deleteAgent(agents, ctx);
 	}
 }
