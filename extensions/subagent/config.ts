@@ -5,7 +5,7 @@ import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 
 export const AGENT_NAMES = ["scout", "planner", "worker", "reviewer"] as const;
-export type AgentName = (typeof AGENT_NAMES)[number];
+export type AgentName = string;
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -23,7 +23,9 @@ const SubagentConfigSchema = Type.Object({
 });
 
 export type AgentConfig = Static<typeof AgentConfigSchema>;
-export type AgentConfigs = Partial<Record<AgentName, AgentConfig>>;
+export type AgentConfigs = Record<string, AgentConfig>;
+
+const ConfigMapSchema = Type.Record(Type.String(), AgentConfigSchema);
 
 export interface Profile {
 	description: string;
@@ -67,10 +69,45 @@ export function configPath(): string {
 	return join(getAgentDir(), "pi-dev-subagents.json");
 }
 
+/** Concurrency caps a user can pick. The pool never runs more than this at once. */
+export const CONCURRENCY_CHOICES = [4, 8, 16, 32] as const;
+export type Concurrency = (typeof CONCURRENCY_CHOICES)[number];
+export const DEFAULT_CONCURRENCY: Concurrency = 4;
+
+export function poolPath(): string {
+	return join(getAgentDir(), "subagent-pool.json");
+}
+
+export function parseConcurrency(value: unknown): Concurrency | undefined {
+	const number = typeof value === "number" ? value : Number(value);
+	return CONCURRENCY_CHOICES.includes(number as Concurrency) ? (number as Concurrency) : undefined;
+}
+
+/** Reads the cap on every call so a change applies without a reload. */
+export function maxConcurrency(): Concurrency {
+	try {
+		const parsed = JSON.parse(readFileSync(poolPath(), "utf8")) as { maxConcurrency?: unknown };
+		return parseConcurrency(parsed?.maxConcurrency) ?? DEFAULT_CONCURRENCY;
+	} catch {
+		return DEFAULT_CONCURRENCY;
+	}
+}
+
+export function setMaxConcurrency(value: Concurrency): void {
+	const target = poolPath();
+	const tmp = `${target}.${process.pid}.tmp`;
+	mkdirSync(dirname(target), { recursive: true });
+	writeFileSync(tmp, `${JSON.stringify({ maxConcurrency: value }, null, 2)}\n`, "utf8");
+	renameSync(tmp, target);
+}
+
 export function loadConfigs(): AgentConfigs {
 	try {
 		const parsed = JSON.parse(readFileSync(configPath(), "utf8")) as unknown;
-		return Value.Check(SubagentConfigSchema, parsed) ? (parsed as AgentConfigs) : {};
+		if (Value.Check(ConfigMapSchema, parsed)) return parsed as AgentConfigs;
+		// Older files used the fixed four-agent shape; keep them working.
+		if (Value.Check(SubagentConfigSchema, parsed)) return parsed as AgentConfigs;
+		return {};
 	} catch {
 		return {};
 	}

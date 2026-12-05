@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Async subagents in Pi, step by step</title>
+<style>
+  :root {
+    --bg: #0b0d11;
+    --panel: #14181f;
+    --screen: #0e1116;
+    --line: #262c36;
+    --text: #e7eaf0;
+    --dim: #8b95a5;
+    --accent: #6cb6ff;
+    --success: #7ee2a8;
+    --warn: #e0a458;
+    --error: #e06c75;
+    --rail: #232a35;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 40px 20px 90px;
+    background: var(--bg); color: var(--text);
+    font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 1060px; margin: 0 auto; }
+  h1 { font-size: 30px; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 21px; margin: 54px 0 10px; }
+  .lede { color: var(--dim); max-width: 80ch; font-size: 17px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; background: #1b2029; padding: 1px 5px; border-radius: 5px; }
+
+  .step {
+    display: grid; grid-template-columns: 74px 1fr; gap: 18px;
+    margin: 26px 0;
+  }
+  .rail { position: relative; }
+  .rail::before {
+    content: ""; position: absolute; left: 25px; top: 34px; bottom: -26px; width: 2px; background: var(--rail);
+  }
+  .step:last-child .rail::before { display: none; }
+  .dot {
+    position: relative; z-index: 1;
+    width: 52px; height: 52px; border-radius: 50%;
+    background: #12161d; border: 1px solid var(--line);
+    display: grid; place-items: center;
+    font: 600 15px/1 ui-monospace, monospace; color: var(--accent);
+  }
+  .time { margin-top: 8px; text-align: center; font: 11px/1.3 ui-monospace, monospace; color: var(--dim); }
+
+  .body h3 { margin: 10px 0 4px; font-size: 17px; }
+  .body p { margin: 6px 0; }
+  .note { color: var(--dim); font-size: 14.5px; }
+  .note b { color: var(--text); font-weight: 600; }
+
+  .term {
+    background: var(--screen);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+    margin: 10px 0 6px;
+    font: 13px/1.65 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .term .bar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 12px; background: #11151c; border-bottom: 1px solid var(--line);
+    color: var(--dim); font-size: 11.5px; letter-spacing: .03em;
+  }
+  .term .bar .grow { flex: 1; }
+  .term .pad { padding: 12px 14px 14px; white-space: pre-wrap; }
+  .u { color: var(--text); }
+  .u::before { content: "> "; color: var(--accent); }
+  .a { color: #cfd6e3; }
+  .tool { color: var(--accent); }
+  .ok { color: var(--success); }
+  .bad { color: var(--error); }
+  .dim { color: var(--dim); }
+  .card { color: var(--warn); }
+  .box { display: block; border-left: 2px solid #2b333f; padding-left: 10px; margin: 6px 0; }
+  .msg { display: block; border-left: 2px solid var(--success); padding-left: 10px; margin: 8px 0; }
+  .cursor { color: var(--dim); }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } .step { grid-template-columns: 56px 1fr; } .dot { width: 40px; height: 40px; font-size: 13px; } .rail::before { left: 19px; } }
+
+  table { width: 100%; border-collapse: collapse; font-size: 14.5px; margin: 10px 0; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--dim); font-weight: 600; }
+
+  .callout { border: 1px solid #3a3226; background: #1a1712; border-radius: 10px; padding: 14px 18px; margin: 18px 0; }
+  .callout strong { color: var(--warn); }
+
+  /* pool lane */
+  .lane { margin: 10px 0 2px; }
+  .lane-head { display: flex; justify-content: space-between; color: var(--dim); font: 11.5px/1.4 ui-monospace, monospace; margin-bottom: 4px; }
+  .lane-rows { display: grid; gap: 5px; }
+  .lane-row { display: grid; grid-template-columns: 54px 1fr; gap: 10px; align-items: center; font: 12px/1 ui-monospace, monospace; color: var(--dim); }
+  .lane-track { position: relative; height: 18px; background: #11151c; border: 1px solid var(--line); border-radius: 4px; }
+  .lane-track i { position: absolute; top: 2px; height: 12px; border-radius: 3px; }
+  .seg-run { background: var(--accent); }
+  .seg-queue { background: #3a4351; }
+  .seg-done { background: var(--success); }
+
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; color: var(--dim); font-size: 13px; margin-top: 8px; }
+  .legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  .legend .run::before { background: var(--accent); }
+  .legend .queue::before { background: #3a4351; }
+  .legend .done::before { background: var(--success); }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Async subagents in Pi, step by step</h1>
+<p class="lede">
+  This is what the new <code>mode: "async"</code> path looks like in the TUI. You ask once, the tool call returns in about one
+  millisecond, delegates run in the background, and results arrive as messages in the same transcript.
+</p>
+<p class="lede">
+  Frames below show real strings from the implementation. Timings come from the measured run: 1 ms return, 2.7 s wall for
+  three delegates, +6.6 MB RSS. Settlement times in the mock are illustrative.
+</p>
+
+<!-- STEP 1 -->
+<div class="step">
+  <div class="rail"><div class="dot">1</div><div class="time">0.0 s</div></div>
+  <div class="body">
+    <h3>You ask for work that splits</h3>
+    <div class="term">
+      <div class="bar"><span>pi</span><span class="grow"></span><span>~/repo</span></div>
+      <div class="pad"><span class="u">fix the flaky slug test, then audit src/auth for dead code while you are at it</span>
+<span class="dim">✦ thinking</span></div>
+    </div>
+    <p class="note">Nothing new here. The agent decides the work splits into independent parts.</p>
+  </div>
+</div>
+
+<!-- STEP 2 -->
+<div class="step">
+  <div class="rail"><div class="dot">2</div><div class="time">1.1 s</div></div>
+  <div class="body">
+    <h3>The agent dispatches, the call returns at once</h3>
+    <div class="term">
+      <div class="bar"><span>pi</span><span class="grow"></span><span>~/repo</span></div>
+      <div class="pad"><span class="a">Three independent pieces. I will run them in the background.</span>
+
+<span class="tool">● subagent</span> <span class="tool">scout, poteto-swarm, scout</span> <span class="dim">· fix the flaky slug test in slug.test.ts</span>
+<span class="box"><span class="dim">detached, wake-ups arrive as messages</span>
+<span class="ok">●</span> scout   <span class="card">a</span> <span class="dim">standard</span>
+<span class="ok">●</span> poteto-swarm    <span class="card">b</span> <span class="dim">standard</span>
+<span class="ok">●</span> scout   <span class="card">c</span> <span class="dim">standard</span></span>
+
+<span class="a">While those run I will start on the changelog.</span></div>
+    </div>
+    <p class="note"><b>This is the change.</b> Today the same call blocks the turn for 5 to 10 seconds. Now it returns a handle list and the turn continues.</p>
+  </div>
+</div>
+
+<!-- STEP 3 -->
+<div class="step">
+  <div class="rail"><div class="dot">3</div><div class="time">1.4 s</div></div>
+  <div class="body">
+    <h3>The main session keeps working</h3>
+    <div class="term">
+      <div class="bar"><span>pi</span><span class="grow"></span><span>~/repo</span></div>
+      <div class="pad"><span class="tool">● read</span> <span class="dim">CHANGELOG.md</span>
+<span class="tool">● edit</span> <span class="dim">CHANGELOG.md</span> <span class="ok">✓</span>
+
+<span class="a">Changelog entry added. Waiting on the three delegates.</span></div>
+    </div>
+    <p class="note">The pool is bounded at 4. Anything beyond that queues and starts when a slot frees.</p>
+    <div class="lane">
+      <div class="lane-head"><span>pool</span><span>K = 4</span></div>
+      <div class="lane-rows">
+        <div class="lane-row"><span>a</span><div class="lane-track"><i class="seg-run" style="left:0;width:64%"></i></div></div>
+        <div class="lane-row"><span>b</span><div class="lane-track"><i class="seg-run" style="left:0;width:78%"></i></div></div>
+        <div class="lane-row"><span>c</span><div class="lane-track"><i class="seg-run" style="left:0;width:52%"></i></div></div>
+        <div class="lane-row"><span>d</span><div class="lane-track"><i class="seg-queue" style="left:0;width:30%"></i></div></div>
+      </div>
+      <div class="legend"><span class="run">running</span><span class="queue">queued</span><span class="done">done</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- STEP 4 -->
+<div class="step">
+  <div class="rail"><div class="dot">4</div><div class="time">1.9 s</div></div>
+  <div class="body">
+    <h3>You can keep typing</h3>
+    <div class="term">
+      <div class="bar"><span>pi</span><span class="grow"></span><span>~/repo</span></div>
+      <div class="pad"><span class="u">also check the README badges</span>
+<span class="dim">queued as steer, delivered after the current tool step</span></div>
+    </div>
+    <p class="note">Your message joins the running turn. Delegates are untouched. No call is blocked by you, and you are not blocked by them.</p>
+  </div>
+</div>
+
+<!-- STEP 5 -->
+<div class="step">
+  <div class="rail"><div class="dot">5</div><div class="time">2.4 s</div></div>
+  <div class="body">
+    <h3>First settlement arrives as a message</h3>
+    <div class="term">
+      <div class="bar"><span>pi</span><span class="grow"></span><span>~/repo</span></div>
+      <div class="pad"><span class="msg"><span class="ok">[a]</span> scout · <span class="ok">COMPLETED</span> · 2.4s
+
+<span class="a">Three runs of slug.test.ts pass. The flake came from Date.now() in the fixture. Fix: freeze the clock in the test.</span></span>
+
+<span class="a">Delegate a is done. Reading its report.</span></div>
+    </div>
+    <p class="note">The message wakes the session with <code>triggerTurn</code>. While a turn is running, Pi steers it instead of starting a second one.</p>
+  </div>
+</div>
+
+<!-- STEP 6 -->
+<div class="step">
+  <div class="rail"><div class="dot">6</div><div class="time">2.7 s</div></div>
+  <div class="body">
+    <h3>Two settlements land together, one message</h3>
+    <div class="term">
+      <div class="bar"><span>pi</span><span class="grow"></span><span>~/repo</span></div>
+      <div class="pad"><span class="msg"><span class="ok">[b]</span> poteto-swarm · <span class="ok">COMPLETED</span> · 2.7s
+
+<span class="a">src/auth/session.ts:112 is dead. No caller since the 2024 refactor.</span>
+
+<span class="ok">[c]</span> scout · <span class="ok">COMPLETED</span> · 1.3s
+
+<span class="a">README badges point at the old CI workflow.</span></span></div>
+    </div>
+    <p class="note">The mailbox debounces for 250 ms, so a burst of completions costs one wake-up, not one per delegate.</p>
+  </div>
+</div>
+
+<!-- STEP 7 -->
+<div class="step">
+  <div class="rail"><div class="dot">7</div><div class="time">3.1 s</div></div>
+  <div class="body">
+    <h3>The agent answers with everything merged</h3>
+    <div class="term">
+      <div class="bar"><span>pi</span><span class="grow"></span><span>~/repo</span></div>
+      <div class="pad"><span class="a">All three are done.
+
+1. slug.test.ts: froze the clock. Three passing runs recorded.
+2. src/auth/session.ts:112: dead code removed, type check clean.
+3. README: badges repointed at the current workflow.
+
+Nothing is still running.</span></div>
+    </div>
+    <p class="note">No extra tool call is needed to collect results. They are already in the transcript.</p>
+  </div>
+</div>
+
+<!-- STEP 8 -->
+<div class="step">
+  <div class="rail"><div class="dot">8</div><div class="time">next launch</div></div>
+  <div class="body">
+    <h3>If you close Pi before a strict delegate finishes</h3>
+    <div class="term">
+      <div class="bar"><span>pi</span><span class="grow"></span><span>~/repo</span></div>
+      <div class="pad"><span class="msg"><span class="dim">Detached subagents finished while this session was closed:</span>
+
+<span class="ok">[audit-7f3a]</span> scout · completed
+<span class="a">No live callers for the legacy retry helper. Deletion is safe.</span></span></div>
+    </div>
+    <p class="note">Only the strict path writes results to disk. Standard in-process delegates die with the process, by design.</p>
+  </div>
+</div>
+
+<h2>Before and after, in one table</h2>
+<table>
+  <tr><th>Moment</th><th>Today</th><th>Async mode</th></tr>
+  <tr><td>Tool call returns</td><td>after the last delegate finishes</td><td>1 ms, with handles</td></tr>
+  <tr><td>You can type</td><td>after the turn ends</td><td>immediately</td></tr>
+  <tr><td>Results arrive</td><td>as one tool result block</td><td>as messages during the turn</td></tr>
+  <tr><td>Three delegates, wall time</td><td>about 7.6 s sequential, 1.8 s parallel read-only</td><td>2.7 s, pool 4</td></tr>
+  <tr><td>Memory</td><td>one full runtime per delegate</td><td>one runtime, +2 MB context per delegate</td></tr>
+  <tr><td>Same-file writes</td><td>can race across processes</td><td>serialized by the shared file queue</td></tr>
+</table>
+
+<div class="callout">
+  <strong>Two paths, one switch.</strong>
+  <code>isolationLevel: "standard"</code> runs in-process and is what the frames above show.
+  <code>isolationLevel: "strict"</code> starts a child process per task, survives a parent exit, and is the only path that writes
+  results to disk.
+</div>
+
+<h2>What is still unproven</h2>
+<table>
+  <tr><th>Item</th><th>Status</th></tr>
+  <tr><td>Wake-up inside a live interactive session</td><td>tested. Two settlements arrived as their own turns, 1.7 s and 1.6 s, dependent started only after its prerequisite.</td></tr>
+  <tr><td>Context budget and timeout abort</td><td>wired, not triggered by a real runaway</td></tr>
+  <tr><td>Strict path end to end</td><td>code present, not run in this pass</td></tr>
+  <tr><td>Reasoning cost of an idle wake-up</td><td>unknown. Every settlement wakes the model once, debounced</td></tr>
+</table>
+
+</main>
+</body>
+</html>
