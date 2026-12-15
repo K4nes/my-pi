@@ -1,20 +1,47 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir, VERSION } from "@earendil-works/pi-coding-agent";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, sep } from "node:path";
 import {
 	type Checkpoint,
+	type CheckpointJournal,
+	type CheckpointKind,
 	readSessionState,
 	saveCheckpoint,
+	saveCheckpointJournal,
 } from "../shared/session-state.ts";
 import { formatDuration, showPanel } from "../shared/ui.ts";
+import {
+	captureCheckpoint,
+	checkpointCompletions,
+	deleteCheckpoint,
+	describeDrift,
+	findCheckpoint,
+	listCheckpointRefs,
+	parseRewindArgs,
+	readHead,
+	recordRewind,
+	restoreCheckpoint,
+	stepBack,
+	stepForward,
+} from "./checkpoints.ts";
+import { type DoctorStatus, runDoctor } from "./doctor.ts";
+import { buildRecap } from "./recap.ts";
 
 let checkpoints: Checkpoint[] = [];
+let journal: CheckpointJournal = { undo: [], redo: [] };
 let agentStartedAt: number | undefined;
 
 function restoreCheckpoints(ctx: ExtensionContext): void {
-	checkpoints = readSessionState(ctx).checkpoints;
+	const state = readSessionState(ctx);
+	checkpoints = state.checkpoints.filter((checkpoint) => checkpoint.kind !== "journal");
+	journal = state.journal;
+}
+
+function currentEntryId(ctx: ExtensionContext): string | undefined {
+	const last = ctx.sessionManager.getBranch().at(-1);
+	return last && typeof last.id === "string" ? last.id : undefined;
 }
 
 async function git(pi: ExtensionAPI, ctx: ExtensionContext, args: string[], timeout = 15_000) {
@@ -27,8 +54,9 @@ function addBlock(lines: string[], text: string, style: (line: string) => string
 	}
 }
 
-function sanitizeOsc(value: string, maxLen: number): string {
-	return value.replace(/[\x07\x1b;\r\n]/g, " ").slice(0, maxLen);
+export function sanitizeOsc(value: string, maxLen: number): string {
+	const clean = value.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+	return Array.from(clean).slice(0, Math.max(0, maxLen)).join("");
 }
 
 function writeOsc(sequence: string): void {
@@ -51,91 +79,58 @@ function terminalNotify(title: string, body: string): void {
 	}
 }
 
-function labelFromStashSubject(subject: string): string {
-	const match = /pi-dev:\s*(.+)$/.exec(subject);
-	if (match?.[1]?.trim()) return match[1].trim();
-	return "checkpoint";
-}
-
-function parseEntryTimestamp(raw: unknown): number | undefined {
-	if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-	if (typeof raw === "string") {
-		const parsed = Date.parse(raw);
-		if (Number.isFinite(parsed)) return parsed;
-	}
-	return undefined;
-}
-
-async function syncCheckpoints(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
-	const result = await git(pi, ctx, [
-		"for-each-ref",
-		"--format=%(refname)\t%(objectname)\t%(creatordate:unix)\t%(subject)",
-		"refs/pi-dev/checkpoints",
-	]);
-	if (result.code !== 0) return;
-	const liveRefs = new Set<string>();
-	const known = new Map(checkpoints.map((checkpoint) => [checkpoint.ref, checkpoint]));
-	for (const line of result.stdout.split("\n")) {
-		if (!line.trim()) continue;
-		const [ref, sha, created, subject = ""] = line.split("\t");
-		if (!ref || !sha || !created) continue;
-		liveRefs.add(ref);
-		if (known.has(ref)) continue;
-		const createdAt = Number(created) * 1_000;
-		if (!Number.isFinite(createdAt)) continue;
-		checkpoints.push({
-			id: ref.split("/").pop() ?? ref,
-			label: labelFromStashSubject(subject),
-			sha,
-			ref,
-			createdAt,
-		});
-	}
-	// Drop entries whose git ref was pruned externally.
-	checkpoints = checkpoints.filter((checkpoint) => liveRefs.has(checkpoint.ref));
-	checkpoints.sort((a, b) => a.createdAt - b.createdAt);
+async function syncCheckpoints(ctx: ExtensionContext): Promise<void> {
+	const live = await listCheckpointRefs(ctx.cwd);
+	checkpoints = live.filter((checkpoint) => checkpoint.kind !== "journal");
 }
 
 async function createCheckpoint(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
 	label: string,
-): Promise<void> {
-	await ctx.waitForIdle();
-	const repo = await git(pi, ctx, ["rev-parse", "--is-inside-work-tree"], 5_000);
-	if (repo.code !== 0 || repo.stdout.trim() !== "true") {
-		ctx.ui.notify("Not inside a git work tree; checkpoint skipped.", "warning");
-		return;
+	kind: CheckpointKind = "snapshot",
+): Promise<Checkpoint | undefined> {
+	const entryId = currentEntryId(ctx);
+	const outcome = await captureCheckpoint({
+		cwd: ctx.cwd,
+		label: label || "checkpoint",
+		kind,
+		...(entryId ? { sessionEntryId: entryId } : {}),
+	});
+	if (!outcome.ok) {
+		const outsideRepo = outcome.reason === "Not inside a git work tree.";
+		ctx.ui.notify(
+			outsideRepo ? "Not inside a git work tree; checkpoint skipped." : `Checkpoint failed: ${outcome.reason}`,
+			outsideRepo ? "warning" : "error",
+		);
+		return undefined;
 	}
-	const created = await git(pi, ctx, ["stash", "create", label ? `pi-dev: ${label}` : "pi-dev checkpoint"]);
-	const sha = created.stdout.trim();
-	if (created.code !== 0) {
-		ctx.ui.notify(`Could not create checkpoint: ${created.stderr.trim() || `git exited with ${created.code}`}`, "error");
-		return;
-	}
-	if (!sha) {
-		ctx.ui.notify("No tracked changes to checkpoint (untracked files are not captured).", "info");
-		return;
-	}
-	const createdAt = Date.now();
-	const id = `cp-${createdAt.toString(36)}`;
-	const ref = `refs/pi-dev/checkpoints/${id}`;
-	const updated = await git(pi, ctx, ["update-ref", ref, sha], 5_000);
-	if (updated.code !== 0) {
-		ctx.ui.notify(`Could not persist checkpoint ref: ${updated.stderr.trim()}`, "error");
-		return;
-	}
-	const checkpoint: Checkpoint = { id, label: label || "checkpoint", sha, ref, createdAt };
-	checkpoints.push(checkpoint);
+	const { checkpoint, changed } = outcome;
 	saveCheckpoint(pi, checkpoint);
-	ctx.ui.notify(`Checkpoint ${id} created (${sha.slice(0, 8)}).`, "info");
+	if (checkpoint.kind !== "journal") {
+		checkpoints = [...checkpoints, checkpoint].sort((a, b) => a.createdAt - b.createdAt);
+	}
+	ctx.ui.notify(
+		`Checkpoint ${checkpoint.id} created (${checkpoint.sha.slice(0, 8)})${changed ? "" : ", working tree unchanged"}.`,
+		"info",
+	);
+	return checkpoint;
 }
 
-async function pruneCheckpoints(pi: ExtensionAPI, ctx: ExtensionContext, keepRaw: string): Promise<void> {
-	await syncCheckpoints(pi, ctx);
-	const keep = keepRaw ? Number(keepRaw) : 10;
+async function pruneCheckpoints(ctx: ExtensionContext, args: string): Promise<void> {
+	await syncCheckpoints(ctx);
+	let keep = 10;
+	let confirmed = false;
+	for (const token of args.trim().split(/\s+/).filter(Boolean)) {
+		if (token === "--yes" || token === "-y") confirmed = true;
+		else if (/^\d+$/.test(token)) keep = Number(token);
+		else {
+			ctx.ui.notify("Usage: /checkpoints prune [keep>=0] [--yes]", "warning");
+			return;
+		}
+	}
 	if (!Number.isSafeInteger(keep) || keep < 0) {
-		ctx.ui.notify("Usage: /checkpoints prune [keep>=0] (default 10)", "warning");
+		ctx.ui.notify("Usage: /checkpoints prune [keep>=0] [--yes]", "warning");
 		return;
 	}
 	if (checkpoints.length <= keep) {
@@ -143,7 +138,11 @@ async function pruneCheckpoints(pi: ExtensionAPI, ctx: ExtensionContext, keepRaw
 		return;
 	}
 	const toDelete = checkpoints.slice(0, checkpoints.length - keep);
-	if (ctx.hasUI) {
+	if (!confirmed) {
+		if (!ctx.hasUI) {
+			ctx.ui.notify(`Prune needs --yes when there is no UI: /checkpoints prune ${keep} --yes`, "error");
+			return;
+		}
 		const ok = await ctx.ui.confirm(
 			"Prune checkpoints?",
 			`Delete ${toDelete.length} older checkpoint ref(s) and keep the latest ${keep}?`,
@@ -152,111 +151,153 @@ async function pruneCheckpoints(pi: ExtensionAPI, ctx: ExtensionContext, keepRaw
 	}
 	let deleted = 0;
 	for (const checkpoint of toDelete) {
-		const res = await git(pi, ctx, ["update-ref", "-d", checkpoint.ref], 5_000);
-		if (res.code === 0) deleted++;
+		if (await deleteCheckpoint(ctx.cwd, checkpoint)) deleted++;
 	}
-	await syncCheckpoints(pi, ctx);
+	await syncCheckpoints(ctx);
 	ctx.ui.notify(`Pruned ${deleted} checkpoint(s); ${checkpoints.length} remaining.`, "info");
 }
 
-async function checkpointPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
-	await syncCheckpoints(pi, ctx);
+async function checkpointPanel(ctx: ExtensionContext): Promise<void> {
+	await syncCheckpoints(ctx);
 	const { theme } = ctx.ui;
 	const lines: string[] = [];
 	if (checkpoints.length === 0) {
 		lines.push(theme.fg("dim", "No checkpoints. Run /checkpoint [label] before a risky change."));
 	} else {
-		for (const [index, checkpoint] of checkpoints.entries()) {
+		for (const checkpoint of checkpoints) {
 			const time = new Date(checkpoint.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 			lines.push(
-				`${theme.fg("dim", `[${index + 1}]`)} ${theme.fg("accent", checkpoint.sha.slice(0, 8))} ${theme.fg("muted", checkpoint.label)} ${theme.fg("dim", time)}`,
+				`${theme.fg("accent", checkpoint.id)} ${theme.fg("muted", checkpoint.label)} ${theme.fg("dim", `${checkpoint.sha.slice(0, 8)} ${time}`)}`,
 			);
 		}
-		lines.push("", theme.fg("dim", "/rewind <n> applies a checkpoint · /checkpoints prune [keep] cleans old refs."));
+		lines.push(
+			"",
+			theme.fg("dim", "/rewind <id> [--force] [--with-session] · /undo · /redo · /checkpoints prune [keep] [--yes]"),
+		);
 	}
 	await showPanel(ctx, "Checkpoints", lines);
 }
 
-async function rewind(
+async function restoreLegacyStash(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
-	args: string,
-): Promise<void> {
-	await syncCheckpoints(pi, ctx);
+	target: Checkpoint,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+	const applied = await git(pi, ctx, ["stash", "apply", target.sha], 60_000);
+	return applied.code === 0 ? { ok: true } : { ok: false, reason: applied.stderr.trim() || applied.stdout.trim() };
+}
+
+async function applyCheckpoint(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	target: Checkpoint,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+	const restored = await restoreCheckpoint(ctx.cwd, target);
+	if (restored.ok || (target.workTree && target.indexTree)) return restored;
+	return restoreLegacyStash(pi, ctx, target);
+}
+
+async function jumpSession(ctx: ExtensionCommandContext, checkpoint: Checkpoint): Promise<void> {
+	if (!checkpoint.sessionEntryId) {
+		ctx.ui.notify("This checkpoint records no session entry; the session branch was left alone.", "warning");
+		return;
+	}
+	if (typeof ctx.navigateTree !== "function") {
+		ctx.ui.notify("Session navigation is unavailable here; the files were restored without moving the branch.", "warning");
+		return;
+	}
+	try {
+		const result = await ctx.navigateTree(checkpoint.sessionEntryId);
+		ctx.ui.notify(
+			result.cancelled ? "Session jump cancelled." : `Session moved to entry ${checkpoint.sessionEntryId}.`,
+			result.cancelled ? "warning" : "info",
+		);
+	} catch (error) {
+		ctx.ui.notify(`Session jump unavailable: ${error instanceof Error ? error.message : String(error)}`, "warning");
+	}
+}
+
+async function rewind(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: string): Promise<void> {
+	await syncCheckpoints(ctx);
+	const options = parseRewindArgs(args);
 	if (checkpoints.length === 0) {
-		ctx.ui.notify("No checkpoints available.", "warning");
+		ctx.ui.notify("No checkpoints available. Run /checkpoint first.", "warning");
 		return;
 	}
-	const raw = args.trim();
-	const index = !raw || raw === "latest" ? checkpoints.length : /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
-	if (!Number.isSafeInteger(index) || index < 1 || index > checkpoints.length) {
-		ctx.ui.notify(`Usage: /rewind [1-${checkpoints.length}]`, "warning");
+	const target = findCheckpoint(options.query, checkpoints);
+	if (!target) {
+		ctx.ui.notify(
+			`Unknown checkpoint "${options.query}". Known: ${checkpoints.map((checkpoint) => checkpoint.id).join(", ")}`,
+			"warning",
+		);
 		return;
 	}
-	const checkpoint = checkpoints[index - 1];
-	if (!ctx.hasUI) {
-		ctx.ui.notify("Rewind needs interactive confirmation.", "warning");
+
+	const drift = describeDrift(target, await readHead(ctx.cwd));
+	if (drift && !options.force) {
+		ctx.ui.notify(`Rewind refused: ${drift}. Re-run with --force to rewind across commits.`, "warning");
 		return;
 	}
-	const ok = await ctx.ui.confirm(
-		"Restore checkpoint?",
-		`Apply ${checkpoint.id} (${checkpoint.sha.slice(0, 8)})?\n\nCurrent tracked and untracked changes are stashed first, then the checkpoint is applied. Untracked files are not part of a checkpoint.`,
-		{ blockedKind: "permission" },
-	);
-	if (!ok) return;
+	if (ctx.hasUI && !options.force) {
+		const ok = await ctx.ui.confirm(
+			"Restore checkpoint?",
+			`${target.id} · ${target.label}\n\nCurrent changes are snapshotted first, so /undo brings them back.${drift ? `\n\nWarning: ${drift}.` : ""}`,
+			{ blockedKind: "permission" },
+		);
+		if (!ok) return;
+	}
 
 	await ctx.waitForIdle();
-	const [status, beforeTop] = await Promise.all([
-		git(pi, ctx, ["status", "--porcelain"], 10_000),
-		git(pi, ctx, ["rev-parse", "-q", "--verify", "stash@{0}"], 5_000),
-	]);
-	const previousStash = beforeTop.code === 0 ? beforeTop.stdout.trim() : "";
-
-	let preRewind: string | undefined;
-	if (status.code === 0 && status.stdout.trim()) {
-		const pushed = await git(
-			pi,
-			ctx,
-			["stash", "push", "--include-untracked", "-m", `pi-dev: pre-rewind ${checkpoint.id}`],
-			60_000,
-		);
-		if (pushed.code !== 0) {
-			ctx.ui.notify(`Could not stash current changes:\n${pushed.stderr.trim()}`, "error");
-			return;
-		}
-		const saved = await git(pi, ctx, ["rev-parse", "-q", "--verify", "stash@{0}"], 5_000);
-		const afterStash = saved.code === 0 ? saved.stdout.trim() : "";
-		// Only record preRewind when stash push actually created a new stash entry.
-		if (afterStash && afterStash !== previousStash) {
-			preRewind = afterStash;
-		}
-	}
-
-	const applied = await git(pi, ctx, ["stash", "apply", checkpoint.sha], 60_000);
-	if (applied.code !== 0) {
-		let recovered = false;
-		// Reset conflicted tracked files before restoring preRewind so stash apply succeeds cleanly.
-		await git(pi, ctx, ["reset", "--hard", "HEAD"], 15_000);
-		if (preRewind) {
-			const restore = await git(pi, ctx, ["stash", "apply", preRewind], 60_000);
-			recovered = restore.code === 0;
-		}
-		ctx.ui.notify(
-			`Restore failed:\n${applied.stderr.trim() || applied.stdout.trim()}\n\n${
-				recovered
-					? "Your previous changes were restored."
-					: preRewind
-						? `Previous changes remain in the stash (${preRewind.slice(0, 8)}).`
-						: "Working tree reset to HEAD."
-			}`,
-			"error",
-		);
+	const previous = await captureCheckpoint({ cwd: ctx.cwd, label: `before ${target.id}`, kind: "journal" });
+	if (!previous.ok) {
+		ctx.ui.notify(`Could not snapshot the current state: ${previous.reason}`, "error");
 		return;
 	}
+	const applied = await applyCheckpoint(pi, ctx, target);
+	if (!applied.ok) {
+		ctx.ui.notify(`Restore failed: ${applied.reason}`, "error");
+		return;
+	}
+	journal = recordRewind(journal, previous.checkpoint);
+	saveCheckpointJournal(pi, journal);
+	ctx.ui.notify(`Restored ${target.id}. /undo returns to the state before this rewind.`, "info");
+
+	if (options.withSession) await jumpSession(ctx, target);
+}
+
+async function stepJournal(
+	pi: ExtensionAPI,
+	ctx: ExtensionCommandContext,
+	direction: "back" | "forward",
+): Promise<void> {
+	const stack = direction === "back" ? journal.undo : journal.redo;
+	if (stack.length === 0) {
+		ctx.ui.notify(direction === "back" ? "Nothing to undo." : "Nothing to redo.", "info");
+		return;
+	}
+	await ctx.waitForIdle();
+	const current = await captureCheckpoint({
+		cwd: ctx.cwd,
+		label: direction === "back" ? "redo step" : "undo step",
+		kind: "journal",
+	});
+	if (!current.ok) {
+		ctx.ui.notify(`Could not snapshot the current state: ${current.reason}`, "error");
+		return;
+	}
+	const step = direction === "back" ? stepBack(journal, current.checkpoint) : stepForward(journal, current.checkpoint);
+	if (!step) return;
+	const applied = await applyCheckpoint(pi, ctx, step.target);
+	if (!applied.ok) {
+		ctx.ui.notify(`${direction === "back" ? "Undo" : "Redo"} failed: ${applied.reason}`, "error");
+		return;
+	}
+	journal = step.journal;
+	saveCheckpointJournal(pi, journal);
 	ctx.ui.notify(
-		preRewind
-			? `Applied checkpoint ${checkpoint.id}. Previous changes are saved in the stash (${preRewind.slice(0, 8)}).`
-			: `Applied checkpoint ${checkpoint.id}.`,
+		direction === "back"
+			? `Undone: restored ${step.target.label}. /redo re-applies the rewind.`
+			: `Redone: restored ${step.target.label}.`,
 		"info",
 	);
 }
@@ -290,43 +331,7 @@ async function diffPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void>
 
 async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 	const session = readSessionState(ctx);
-	const branch = ctx.sessionManager.getBranch();
-	const toolCounts = new Map<string, number>();
-	const files = new Set<string>();
-	let userTurns = 0;
-	let assistantTurns = 0;
-	let cost = 0;
-	let input = 0;
-	let output = 0;
-
-	for (const entry of branch) {
-		if (entry.type !== "message") continue;
-		const message = entry.message;
-		if (message.role === "user") {
-			userTurns++;
-			continue;
-		}
-		if (message.role === "toolResult") {
-			toolCounts.set(message.toolName, (toolCounts.get(message.toolName) ?? 0) + 1);
-			continue;
-		}
-		if (message.role !== "assistant") continue;
-		assistantTurns++;
-		cost += message.usage?.cost?.total ?? 0;
-		input += message.usage?.input ?? 0;
-		output += message.usage?.output ?? 0;
-		for (const block of message.content) {
-			if (block.type !== "toolCall") continue;
-			if (!["edit", "write"].includes(block.name)) continue;
-			if (typeof block.arguments !== "object" || block.arguments === null) continue;
-			if ("path" in block.arguments && typeof block.arguments.path === "string") {
-				files.add(block.arguments.path);
-			}
-		}
-	}
-
-	const startedAt = parseEntryTimestamp(branch[0]?.timestamp) ?? Date.now();
-	const todoDone = session.todos.filter((todo) => todo.status === "done").length;
+	const recap = buildRecap(ctx.sessionManager.getBranch(), session.todos);
 	const [status, diff] = await Promise.all([
 		git(pi, ctx, ["status", "--short"], 5_000),
 		git(pi, ctx, ["diff", "--stat", "--no-color", "HEAD"], 15_000),
@@ -336,22 +341,27 @@ async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void
 	const lines = [
 		theme.fg("accent", "Session"),
 		`  ${theme.fg("muted", "model")}   ${ctx.model?.id ?? "none"}`,
-		`  ${theme.fg("muted", "turns")}   ${userTurns} user · ${assistantTurns} assistant`,
-		`  ${theme.fg("muted", "time")}    ${formatDuration(Math.max(0, Date.now() - startedAt))}`,
-		`  ${theme.fg("muted", "usage")}   ↑${input} ↓${output} · $${cost.toFixed(4)}`,
-		`  ${theme.fg("muted", "tasks")}   ${todoDone}/${session.todos.length} done`,
+		`  ${theme.fg("muted", "turns")}   ${recap.userTurns} user · ${recap.assistantTurns} assistant`,
+		`  ${theme.fg("muted", "time")}    ${formatDuration(Math.max(0, Date.now() - recap.startedAt))}`,
+		`  ${theme.fg("muted", "usage")}   ↑${recap.input} ↓${recap.output} · $${recap.cost.toFixed(4)}`,
+		`  ${theme.fg("muted", "tasks")}   ${recap.todosDone}/${recap.todosTotal} done`,
 		"",
 		theme.fg("accent", "Tools"),
 	];
-	const sortedTools = [...toolCounts].sort((a, b) => b[1] - a[1]);
-	if (sortedTools.length === 0) lines.push(theme.fg("dim", "  none"));
-	for (const [name, count] of sortedTools.slice(0, 12)) {
-		lines.push(`  ${theme.fg("muted", name)} ${theme.fg("dim", `×${count}`)}`);
+	if (recap.tools.length === 0) lines.push(theme.fg("dim", "  none"));
+	for (const tool of recap.tools.slice(0, 12)) {
+		lines.push(`  ${theme.fg("muted", tool.name)} ${theme.fg("dim", `×${tool.count}`)}`);
 	}
 	lines.push("", theme.fg("accent", "Files touched"));
-	if (files.size === 0) lines.push(theme.fg("dim", "  none"));
-	for (const file of [...files].slice(0, 20)) lines.push(`  ${theme.fg("muted", file)}`);
-	if (files.size > 20) lines.push(theme.fg("dim", `  … ${files.size - 20} more`));
+	if (recap.files.length === 0) lines.push(theme.fg("dim", "  none"));
+	for (const file of recap.files.slice(0, 20)) lines.push(`  ${theme.fg("muted", file)}`);
+	if (recap.files.length > 20) lines.push(theme.fg("dim", `  … ${recap.files.length - 20} more`));
+	if (recap.decisions.length > 0) {
+		lines.push("", theme.fg("accent", "Decisions"));
+		for (const decision of recap.decisions.slice(0, 8)) {
+			lines.push(`  ${theme.fg("muted", decision.question)}${decision.answer ? theme.fg("dim", ` → ${decision.answer}`) : ""}`);
+		}
+	}
 	lines.push("", theme.fg("accent", "Working tree"));
 	if (status.code !== 0) lines.push(theme.fg("dim", "  not a git repository"));
 	else {
@@ -367,67 +377,85 @@ async function recapPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void
 	await showPanel(ctx, "Recap", lines);
 }
 
+const DOCTOR_FEATURES = (agentDir: string) => [
+	{ name: "startup-panel", path: join(agentDir, "extensions", "startup-panel.ts") },
+	{ name: "footer", path: join(agentDir, "extensions", "footer", "index.ts") },
+	{ name: "tool-rows", path: join(agentDir, "extensions", "tool-rows", "index.ts") },
+	{ name: "stream-perf", path: join(agentDir, "extensions", "stream-perf", "index.ts") },
+	{ name: "todos", path: join(agentDir, "extensions", "todos", "index.ts"), expectedTools: ["todo"] },
+	{
+		name: "subagent",
+		path: join(agentDir, "extensions", "subagent", "index.ts"),
+		expectedTools: ["subagent", "subagent_cancel"],
+	},
+	{ name: "servers", path: join(agentDir, "extensions", "servers", "index.ts") },
+	{ name: "permissions", path: join(agentDir, "extensions", "permissions", "index.ts") },
+	{ name: "ask-user", path: join(agentDir, "extensions", "ask-user", "index.ts"), expectedTools: ["ask_user"] },
+	{
+		name: "web",
+		path: join(agentDir, "extensions", "web", "index.ts"),
+		expectedTools: ["web_fetch", "web_fetch_many", "web_search"],
+	},
+	{ name: "open", path: join(agentDir, "extensions", "open", "index.ts") },
+	{ name: "image-paste", path: join(agentDir, "extensions", "image-paste", "index.ts") },
+	{ name: "workbench", path: join(agentDir, "extensions", "workbench", "index.ts") },
+];
+
+function readTextFile(path: string): string | undefined {
+	try {
+		return readFileSync(path, "utf8");
+	} catch {
+		return undefined;
+	}
+}
+
 async function doctorPanel(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
 	const session = readSessionState(ctx);
 	const { theme } = ctx.ui;
-	const settings = pi.getSettings();
-	const tools = pi.getAllTools().map((tool) => tool.name);
-	const commands = pi.getCommands();
 	const agentDir = getAgentDir();
-
-	const knownFeatures: Array<{ name: string; path: string; expectedTools?: string[] }> = [
-		{ name: "startup-panel", path: join(agentDir, "extensions", "startup-panel.ts") },
-		{ name: "footer", path: join(agentDir, "extensions", "footer", "index.ts") },
-		{ name: "tool-rows", path: join(agentDir, "extensions", "tool-rows", "index.ts") },
-		{ name: "stream-perf", path: join(agentDir, "extensions", "stream-perf", "index.ts") },
-		{ name: "todos", path: join(agentDir, "extensions", "todos", "index.ts"), expectedTools: ["todo"] },
-		{ name: "subagent", path: join(agentDir, "extensions", "subagent", "index.ts"), expectedTools: ["subagent"] },
-		{ name: "servers", path: join(agentDir, "extensions", "servers", "index.ts") },
-		{ name: "permissions", path: join(agentDir, "extensions", "permissions", "index.ts") },
-		{ name: "ask-user", path: join(agentDir, "extensions", "ask-user", "index.ts"), expectedTools: ["ask_user"] },
-		{ name: "web", path: join(agentDir, "extensions", "web", "index.ts"), expectedTools: ["web_fetch", "web_search"] },
-		{ name: "open", path: join(agentDir, "extensions", "open", "index.ts") },
-		{ name: "image-paste", path: join(agentDir, "extensions", "image-paste", "index.ts") },
-		{ name: "workbench", path: join(agentDir, "extensions", "workbench", "index.ts") },
-	];
-
-	const sharedPresent = existsSync(join(agentDir, "extensions", "shared", "session-state.ts"));
-	const installed = knownFeatures.filter((feature) => existsSync(feature.path));
-	const inactive = knownFeatures.filter((feature) => !existsSync(feature.path)).map((feature) => feature.name);
-	const expectedTools = installed.flatMap((feature) => feature.expectedTools ?? []);
-	const missingTools = expectedTools.filter((name) => !tools.includes(name));
-
+	const settings = pi.getSettings();
 	const availableModels = ctx.modelRegistry.getAvailable();
-	const providerCount = new Set(availableModels.map((model) => model.provider)).size;
-	const promptCount = commands.filter((command) => command.source === "prompt").length;
-	const skillCount = commands.filter((command) => command.source === "skill").length;
+	const commands = pi.getCommands();
 	const gitVersion = await pi.exec("git", ["--version"], { timeout: 5_000 });
 	const sessionDir = ctx.sessionManager.getSessionDir();
 	const home = homedir();
 	const shownDir = sessionDir === home || sessionDir.startsWith(`${home}${sep}`) ? `~${sessionDir.slice(home.length)}` : sessionDir;
 
-	const mark = (ok: boolean) => (ok ? theme.fg("success", "✓") : theme.fg("warning", "!"));
-	const infoMark = theme.fg("dim", "–");
+	const report = runDoctor({
+		agentDir,
+		features: DOCTOR_FEATURES(agentDir),
+		settings: { theme: settings.theme, quietStartup: settings.quietStartup },
+		tools: pi.getAllTools().map((tool) => tool.name),
+		promptCount: commands.filter((command) => command.source === "prompt").length,
+		skillCount: commands.filter((command) => command.source === "skill").length,
+		providerCount: new Set(availableModels.map((model) => model.provider)).size,
+		modelCount: availableModels.length,
+		sessionDir: shownDir,
+		gitVersion: gitVersion.code === 0 ? gitVersion.stdout.trim() : undefined,
+		exists: existsSync,
+		readFile: readTextFile,
+	});
 
-	const extSummary =
-		inactive.length === 0
-			? `${installed.length}/${knownFeatures.length} active`
-			: `${installed.length}/${knownFeatures.length} active (off: ${inactive.join(", ")})`;
-
-	const lines = [
-		theme.fg("accent", `pi dev · pi ${VERSION}`),
+	const marks: Record<DoctorStatus, string> = {
+		ok: theme.fg("success", "✓"),
+		warn: theme.fg("warning", "!"),
+		error: theme.fg("error", "✗"),
+		info: theme.fg("dim", "–"),
+	};
+	const details: Record<DoctorStatus, string> = {
+		ok: "muted",
+		warn: "warning",
+		error: "error",
+		info: "dim",
+	};
+	const lines = [theme.fg("accent", `pi dev · pi ${VERSION}`), ""];
+	for (const row of report.rows) {
+		lines.push(`${marks[row.status]} ${row.label} ${theme.fg(details[row.status], row.detail)}`);
+	}
+	lines.push(
 		"",
-		`${mark(existsSync(join(agentDir, "themes", "pi-dev.json")) && settings.theme === "pi-dev")} theme ${theme.fg("muted", String(settings.theme ?? "unset"))}`,
-		`${mark(sharedPresent && installed.length > 0)} extensions ${theme.fg("muted", sharedPresent ? extSummary : "shared/ missing")}`,
-		`${mark(missingTools.length === 0)} tools ${theme.fg("muted", missingTools.length ? `missing ${missingTools.join(", ")}` : expectedTools.join(", ") || "none installed")}`,
-		`${promptCount > 0 ? mark(true) : infoMark} prompts ${theme.fg(promptCount > 0 ? "muted" : "dim", `${promptCount} loaded`)}`,
-		`${skillCount > 0 ? mark(true) : infoMark} skills ${theme.fg(skillCount > 0 ? "muted" : "dim", `${skillCount} loaded`)}`,
-		`${mark(providerCount > 0)} providers ${theme.fg("muted", providerCount > 0 ? `${providerCount} provider(s) · ${availableModels.length} model(s)` : "none — run /login")}`,
-		`${mark(gitVersion.code === 0)} git ${theme.fg("muted", gitVersion.stdout.trim() || "missing")}`,
-		`${infoMark} sessions ${theme.fg("dim", shownDir)}`,
-		"",
-		`${theme.fg("muted", "mode")} ${session.permissionMode} · ${theme.fg("muted", "tasks")} ${session.todos.length}`,
-	];
+		`${theme.fg("muted", "mode")} ${session.permissionMode} · ${theme.fg("muted", "tasks")} ${session.todos.length} · ${theme.fg("muted", "checkpoints")} ${checkpoints.length} · ${theme.fg("muted", "undo")} ${journal.undo.length}`,
+	);
 	await showPanel(ctx, "Doctor", lines);
 }
 
@@ -440,13 +468,16 @@ function helpPanel(ctx: ExtensionContext): Promise<void> {
 		theme.fg("accent", "Workflow"),
 		`  ${theme.fg("text", "/todos")}       interactive task manager`,
 		`  ${theme.fg("text", "/recap")}       local session summary`,
-		`  ${theme.fg("text", "/checkpoint")}  snapshot tracked changes · ${theme.fg("text", "/checkpoints prune")} · ${theme.fg("text", "/rewind")}`,
+		`  ${theme.fg("text", "/checkpoint")}  snapshot tracked and untracked changes`,
+		`  ${theme.fg("text", "/checkpoints")} list snapshots · ${theme.fg("text", "/checkpoints prune [keep] [--yes]")}`,
+		`  ${theme.fg("text", "/rewind")}      restore a snapshot by id · ${theme.fg("dim", "--force · --with-session")}`,
+		`  ${theme.fg("text", "/undo")}        revert the last rewind · ${theme.fg("text", "/redo")} reapplies it`,
 		`  ${theme.fg("text", "/diff")}        working-tree status, unstaged, and staged stats`,
 		`  ${theme.fg("text", "/permissions")} full · ask · auto · strict`,
 		`  ${theme.fg("text", "/subagents")}   subagent model · thinking · prompt`,
 		`  ${theme.fg("text", "/open")}        open a URL, HTML, image, or PDF · ${theme.fg("dim", "ctrl+alt+o")}`,
 		`  ${theme.fg("text", "/servers")}     inspect and stop project dev servers`,
-		`  ${theme.fg("text", "/doctor")}      resource and provider checks`,
+		`  ${theme.fg("text", "/doctor")}      resource, manifest, and provider checks`,
 		"",
 		theme.fg("accent", "Agent tools"),
 		`  ${theme.fg("text", "todo")}         plan and track multi-step work`,
@@ -458,7 +489,7 @@ function helpPanel(ctx: ExtensionContext): Promise<void> {
 		theme.fg("accent", "Resources"),
 		`  ${theme.fg("muted", "theme")} pi-dev`,
 		"",
-		theme.fg("dim", `${session.todos.length} tasks · permission ${session.permissionMode}`),
+		theme.fg("dim", `${session.todos.length} tasks · permission ${session.permissionMode} · ${checkpoints.length} checkpoints`),
 	];
 	return showPanel(ctx, "Pi Dev", lines);
 }
@@ -466,10 +497,12 @@ function helpPanel(ctx: ExtensionContext): Promise<void> {
 export default function workbench(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		restoreCheckpoints(ctx);
+		await syncCheckpoints(ctx);
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {
 		restoreCheckpoints(ctx);
+		await syncCheckpoints(ctx);
 	});
 
 	pi.registerCommand("pi-dev", {
@@ -478,34 +511,41 @@ export default function workbench(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("checkpoint", {
-		description: "Snapshot tracked git changes before a risky edit",
-		handler: async (args, ctx) => createCheckpoint(pi, ctx, args.trim()),
+		description: "Snapshot tracked and untracked changes before a risky edit",
+		handler: async (args, ctx) => {
+			await createCheckpoint(pi, ctx, args.trim());
+		},
 	});
 
 	pi.registerCommand("checkpoints", {
-		description: "List git checkpoints, or prune old refs (/checkpoints prune [keep])",
+		description: "List git checkpoints, or prune old refs (/checkpoints prune [keep] [--yes])",
 		handler: async (args, ctx) => {
 			const trimmed = args.trim();
 			if (trimmed === "prune" || trimmed.startsWith("prune ")) {
-				await pruneCheckpoints(pi, ctx, trimmed.slice("prune".length).trim());
+				await pruneCheckpoints(ctx, trimmed.slice("prune".length).trim());
 				return;
 			}
-			await checkpointPanel(pi, ctx);
+			await checkpointPanel(ctx);
 		},
 	});
 
 	pi.registerCommand("rewind", {
-		description: "Apply a checkpoint onto the working tree",
+		description: "Restore a checkpoint by id (/rewind [--to] <id|entry> [--force] [--with-session])",
 		getArgumentCompletions: (prefix) => {
-			const values = checkpoints.map((_, index) => String(index + 1)).filter((value) => value.startsWith(prefix));
-			return values.length > 0 ? values.map((value) => ({ value, label: value })) : null;
+			const items = checkpointCompletions(prefix, checkpoints);
+			return items.length > 0 ? items : null;
 		},
 		handler: async (args, ctx) => rewind(pi, ctx, args),
 	});
 
 	pi.registerCommand("undo", {
-		description: "Apply the latest checkpoint",
-		handler: async (_args, ctx) => rewind(pi, ctx, "latest"),
+		description: "Revert the last rewind",
+		handler: async (_args, ctx) => stepJournal(pi, ctx, "back"),
+	});
+
+	pi.registerCommand("redo", {
+		description: "Reapply a reverted rewind",
+		handler: async (_args, ctx) => stepJournal(pi, ctx, "forward"),
 	});
 
 	pi.registerCommand("diff", {
@@ -514,17 +554,22 @@ export default function workbench(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("recap", {
-		description: "Summarize this session locally: turns, tools, files, git",
+		description: "Summarize this session locally: turns, spend, tools, files, git",
 		handler: async (_args, ctx) => recapPanel(pi, ctx),
 	});
 
 	pi.registerCommand("doctor", {
-		description: "Check Pi Dev resources, tools, and providers",
+		description: "Check Pi Dev resources, manifest, tools, and providers",
 		handler: async (_args, ctx) => doctorPanel(pi, ctx),
 	});
 
-	pi.on("agent_start", async () => {
+	pi.on("agent_start", async (_event, ctx) => {
 		agentStartedAt = Date.now();
+		if (process.env.PI_DEV_AUTO_CHECKPOINT !== "1") return;
+		const outcome = await captureCheckpoint({ cwd: ctx.cwd, label: "auto", kind: "snapshot" });
+		if (!outcome.ok) return;
+		saveCheckpoint(pi, outcome.checkpoint);
+		checkpoints = [...checkpoints, outcome.checkpoint].sort((a, b) => a.createdAt - b.createdAt);
 	});
 
 	pi.on("session_shutdown", async () => {

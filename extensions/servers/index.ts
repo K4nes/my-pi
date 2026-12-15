@@ -1,193 +1,50 @@
-import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, relative, sep } from "node:path";
-import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	type ExtensionAPI,
+	type ExtensionContext,
+	isBashToolResult,
+	isPowerShellToolResult,
+} from "@earendil-works/pi-coding-agent";
+import { matchesKey } from "@earendil-works/pi-tui";
 import { MenuPanel, type MenuAction, type MenuItem } from "../shared/menu.ts";
+import {
+	canonicalPath,
+	type DiscoveredListener,
+	discoverListeners,
+	displayPath,
+	isProjectServer,
+	shouldArmServerTouched,
+} from "./listeners.ts";
+import {
+	describeServer,
+	RECYCLED_REASON,
+	restartCommand,
+	startDetached,
+	stopPid,
+} from "./supervise.ts";
 
-export interface Listener {
-	pid: number;
-	port: number;
-	name: string;
-}
+export {
+	canonicalPath,
+	isProjectCommand,
+	isProjectServer,
+	parseLsof,
+	parseNetstat,
+	parseNetstatBsd,
+	parseNetstatWindows,
+	parseProcNetTcp,
+	parseProcStat,
+	parseSs,
+	parseWindowsNetTcp,
+	procListeners,
+	shouldArmServerTouched,
+} from "./listeners.ts";
 
-interface Server extends Listener {
-	cwd: string;
-	command: string;
+interface Server extends DiscoveredListener {
 	project: boolean;
 }
 
 const DEV_SERVER_COMMAND =
 	/\b(?:npm|pnpm|yarn|bun)\b[^\n;&|]*\b(?:dev|start|serve)\b|\b(?:vite|next\s+dev|nuxt\s+dev|svelte-kit\s+dev|astro\s+dev|webpack\s+serve|http-server|uvicorn|flask\s+run|rails\s+server|php\s+-S|python(?:3)?\s+-m\s+http\.server|deno\s+task\s+dev|nx\s+serve|turbo\s+dev)\b/i;
-
-function run(command: string, args: string[]): string | null {
-	try {
-		return execFileSync(command, args, {
-			encoding: "utf8",
-			timeout: 2_000,
-			stdio: ["ignore", "pipe", "ignore"],
-		});
-	} catch {
-		return null;
-	}
-}
-
-export function parseSs(text: string): Listener[] | null {
-	const listeners: Listener[] = [];
-	let sawUsersColumn = false;
-	for (const line of text.split("\n")) {
-		const headerMatch = /^\S+\s+\d+\s+\d+\s+(\S+):(\d+)\s+\S+\s+(.*)$/.exec(line);
-		if (!headerMatch) continue;
-		const port = Number(headerMatch[2]);
-		if (!Number.isSafeInteger(port) || port <= 0) continue;
-		const rest = headerMatch[3] ?? "";
-		if (!rest.includes("users:(")) continue;
-		sawUsersColumn = true;
-		for (const proc of rest.matchAll(/\("([^"]+)",pid=(\d+)/g)) {
-			const pid = Number(proc[2]);
-			if (!Number.isSafeInteger(pid) || pid <= 0) continue;
-			listeners.push({ pid, port, name: proc[1] });
-		}
-	}
-	if (listeners.length === 0 && sawUsersColumn) return null;
-	return listeners;
-}
-
-export function parseLsof(text: string): Listener[] {
-	const listeners: Listener[] = [];
-	for (const line of text.split("\n").slice(1)) {
-		const columns = line.trim().split(/\s+/);
-		if (columns.length < 9) continue;
-		const pid = Number(columns[1]);
-		const address = columns[8] ?? "";
-		const port = Number(address.slice(address.lastIndexOf(":") + 1));
-		if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(port) || port <= 0) continue;
-		listeners.push({ pid, port, name: columns[0] });
-	}
-	return listeners;
-}
-
-export function parseNetstat(text: string): Listener[] {
-	const listeners: Listener[] = [];
-	for (const line of text.split("\n")) {
-		const columns = line.trim().split(/\s+/);
-		if (columns.length < 5 || !/^tcp/i.test(columns[0] ?? "")) continue;
-		if (!/LISTEN(?:ING)?/i.test(line)) continue;
-		const local = columns[3] ?? "";
-		const port = Number(local.slice(local.lastIndexOf(":") + 1));
-		const owner = columns.find((column) => /^\d+\//.test(column));
-		const pid = owner ? Number(owner.split("/")[0]) : Number(columns.at(-1));
-		const name = owner ? owner.split("/")[1] ?? "?" : "?";
-		if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(port) || port <= 0) continue;
-		listeners.push({ pid, port, name });
-	}
-	return listeners;
-}
-
-function listeners(): { values: Listener[]; error?: string } {
-	const ss = run("ss", ["-ltnp"]);
-	if (ss !== null) {
-		const parsed = parseSs(ss);
-		if (parsed !== null) return { values: parsed };
-	}
-	const lsof = run("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"]);
-	if (lsof !== null) return { values: parseLsof(lsof) };
-	const netstat = run("netstat", ["-ltnp"]);
-	if (netstat !== null) return { values: parseNetstat(netstat) };
-	return { values: [], error: "Cannot list listening ports. Install iproute2 (ss) or lsof." };
-}
-
-function processInfo(pid: number): { name: string; command: string; cwd: string } {
-	let name = "";
-	let command = "";
-	let cwd = "";
-	try {
-		name = readFileSync(`/proc/${pid}/comm`, "utf8").trim();
-	} catch {
-		// Not Linux or the process exited.
-	}
-	try {
-		command = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean).join(" ");
-	} catch {
-		// Not Linux or the process exited.
-	}
-	try {
-		cwd = readlinkSync(`/proc/${pid}/cwd`);
-	} catch {
-		// Not Linux, permission denied, or the process exited.
-	}
-	if (!name || !command) {
-		const ps = run("ps", ["-p", String(pid), "-o", "comm=", "-o", "args="]);
-		if (ps) {
-			const line = ps.trim();
-			name ||= line.split(/\s+/)[0] ?? "";
-			command ||= line;
-		}
-	}
-	if (!cwd && process.platform === "darwin") {
-		const result = run("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"]);
-		const match = result?.split("\n").find((line) => line.startsWith("n"));
-		cwd = match?.slice(1) ?? "";
-	}
-	if (!name) name = command.split(/\s+/)[0] ?? "?";
-	return { name, command, cwd };
-}
-
-function isInside(base: string, path: string): boolean {
-	if (!path) return false;
-	if (path === base) return true;
-	const rel = relative(base, path);
-	return rel.length > 0 && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-}
-
-/**
- * Check whether `command` references `base` at a real path boundary so
- * `/home/me/app-v2` does not falsely match `/home/me/app`.
- */
-export function isProjectCommand(base: string, command: string): boolean {
-	if (!base || !command) return false;
-	const normalizedBase = base.endsWith(sep) && base.length > 1 ? base.slice(0, -1) : base;
-	let from = 0;
-	while (true) {
-		const at = command.indexOf(normalizedBase, from);
-		if (at < 0) return false;
-		const before = at === 0 ? "" : command[at - 1];
-		const after = command[at + normalizedBase.length] ?? "";
-		const validBefore = !before || /[\s"'=:]/.test(before);
-		const validAfter = !after || after === "/" || after === "\\" || /[\s"'=:]/.test(after);
-		if (validBefore && validAfter) return true;
-		from = at + normalizedBase.length;
-	}
-}
-
-function displayPath(base: string, cwd: string): string {
-	if (!cwd) return "?";
-	const home = homedir();
-	const shown = cwd === home ? "~" : cwd.startsWith(`${home}/`) ? `~${cwd.slice(home.length)}` : cwd;
-	if (isInside(base, cwd)) {
-		const rel = relative(base, cwd);
-		return rel || ".";
-	}
-	return shown;
-}
-
-function discover(base: string, all: boolean): { servers: Server[]; error?: string } {
-	const found = listeners();
-	const seen = new Set<string>();
-	const servers: Server[] = [];
-	for (const listener of found.values) {
-		if (listener.pid === process.pid || listener.pid === process.ppid) continue;
-		const key = `${listener.pid}:${listener.port}`;
-		if (seen.has(key)) continue;
-		seen.add(key);
-		const info = processInfo(listener.pid);
-		const project = isInside(base, info.cwd) || isProjectCommand(base, info.command);
-		if (!all && !project) continue;
-		servers.push({ ...listener, ...info, project });
-	}
-	servers.sort((a, b) => (a.project === b.project ? a.port - b.port : a.project ? -1 : 1));
-	return { servers, error: found.error };
-}
 
 function delay(ms: number): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -195,110 +52,67 @@ function delay(ms: number): Promise<void> {
 	return promise;
 }
 
-function isAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		// EPERM means the process exists, owned by another user.
-		return code === "EPERM";
+function discoverServers(cwd: string, all: boolean): { servers: Server[]; base: string; error?: string } {
+	const base = canonicalPath(cwd);
+	const { listeners, error } = discoverListeners({ includeUnowned: all });
+	const seen = new Set<string>();
+	const servers: Server[] = [];
+	for (const listener of listeners) {
+		if (listener.pid !== null && (listener.pid === process.pid || listener.pid === process.ppid)) continue;
+		const key = `${listener.pid ?? "none"}:${listener.port}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const project = isProjectServer(base, listener);
+		if (!all && !project) continue;
+		servers.push({ ...listener, project });
 	}
+	servers.sort((a, b) => (a.project === b.project ? a.port - b.port : a.project ? -1 : 1));
+	return { servers, base, error };
 }
 
-function childrenOf(pid: number): number[] {
-	const children = new Set<number>();
-	try {
-		const tasks = readdirSync(`/proc/${pid}/task`);
-		for (const tid of tasks) {
-			try {
-				const text = readFileSync(`/proc/${pid}/task/${tid}/children`, "utf8");
-				for (const value of text.trim().split(/\s+/)) {
-					const child = Number(value);
-					if (Number.isSafeInteger(child) && child > 0) children.add(child);
-				}
-			} catch {
-				// Task exited.
-			}
-		}
-		return [...children];
-	} catch {
-		// Fall back to pgrep on macOS/BSD.
+function projectPids(servers: readonly Server[]): Set<number> {
+	const pids = new Set<number>();
+	for (const server of servers) {
+		if (server.project && server.pid !== null) pids.add(server.pid);
 	}
-	const pgrep = run("pgrep", ["-P", String(pid)]);
-	if (!pgrep) return [];
-	for (const line of pgrep.trim().split(/\s+/)) {
-		const child = Number(line);
-		if (Number.isSafeInteger(child) && child > 0) children.add(child);
-	}
-	return [...children];
+	return pids;
 }
 
-function descendants(pid: number): number[] {
-	const result: number[] = [];
-	const visited = new Set<number>([pid]);
-	const walk = (parent: number) => {
-		for (const child of childrenOf(parent)) {
-			if (visited.has(child)) continue;
-			visited.add(child);
-			result.push(child);
-			walk(child);
-		}
-	};
-	walk(pid);
-	return result;
+function serverIdentity(server: Server) {
+	return { pid: server.pid, starttime: server.starttime, socketInode: server.socketInode };
 }
 
-async function stopPid(pid: number): Promise<void> {
-	if (pid <= 1 || pid === process.pid || pid === process.ppid) {
-		throw new Error(`Refusing to stop protected PID ${pid}.`);
-	}
-	if (process.platform === "win32") {
-		execFileSync("taskkill", ["/F", "/T", "/PID", String(pid)], { stdio: "ignore" });
-		return;
-	}
-	const tree = descendants(pid);
-	let lastError: NodeJS.ErrnoException | undefined;
-	const send = (target: number, sig: NodeJS.Signals) => {
-		try {
-			process.kill(target, sig);
-		} catch (error) {
-			const err = error as NodeJS.ErrnoException;
-			if (err.code !== "ESRCH") lastError = err;
-		}
-	};
+function parseRowValue(value: string, action: string): { pid: number | null; port: number } | null {
+	const match = new RegExp(`^${action}:(none|\\d+):(\\d+)$`).exec(value);
+	if (!match) return null;
+	const port = Number(match[2]);
+	if (!Number.isSafeInteger(port) || port <= 0) return null;
+	return { pid: match[1] === "none" ? null : Number(match[1]), port };
+}
 
-	for (const child of [...tree].reverse()) send(child, "SIGTERM");
-	send(pid, "SIGTERM");
-	await delay(500);
-	for (const target of [...tree, pid]) {
-		if (!isAlive(target)) continue;
-		send(target, "SIGKILL");
-	}
-	await delay(100);
-	if (isAlive(pid)) {
-		const reason = lastError?.code === "EPERM" ? "permission denied (owned by another user)" : (lastError?.message ?? "process still alive");
-		throw new Error(`PID ${pid} could not be stopped: ${reason}.`);
-	}
+async function showServer(ctx: ExtensionContext, server: Server): Promise<void> {
+	const lines = await describeServer(server);
+	ctx.ui.notify(lines.join("\n"), "info");
 }
 
 async function chooseServer(
 	ctx: ExtensionContext,
 	servers: Server[],
+	base: string,
 	all: boolean,
 ): Promise<string | undefined> {
 	return ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
 		const items: MenuItem[] = servers.map((server) => ({
-			value: `stop:${server.pid}:${server.port}`,
+			value: `stop:${server.pid ?? "none"}:${server.port}`,
 			cells: [
 				`${theme.fg(server.project ? "success" : "dim", server.project ? "●" : "○")} ${theme.fg("accent", `:${server.port}`)}`,
-				theme.fg("muted", String(server.pid)),
+				theme.fg("muted", server.pid === null ? "root" : String(server.pid)),
 				theme.fg("text", server.name),
-				theme.fg(server.project ? "muted" : "dim", displayPath(ctx.cwd, server.cwd)),
+				theme.fg(server.project ? "muted" : "dim", displayPath(base, server.cwd, homedir())),
 			],
 		}));
 		const actions: MenuAction[] = [];
-		if (servers.some((server) => server.project)) {
+		if (servers.some((server) => server.project && server.pid !== null)) {
 			actions.push({ value: "killAll", label: theme.fg("warning", "■ Kill all project servers") });
 		}
 		actions.push({
@@ -313,15 +127,23 @@ async function chooseServer(
 			theme,
 			{
 				title: "Dev servers",
-				subtitle: `${ctx.cwd} · ${servers.length} listener${servers.length === 1 ? "" : "s"}${all ? " (all)" : " (project)"}`,
+				subtitle: `${base} · ${servers.length} listener${servers.length === 1 ? "" : "s"}${all ? " (all)" : " (project)"}`,
 				headers: ["Port", "PID", "Process", "CWD"].map((header) => theme.fg("dim", header)),
 				widths: [10, 8, 12, 0],
 				maxFlex: 48,
 				maxWidth: 100,
 				emptyText: all ? "No listening TCP servers." : "No project servers listening. Toggle all listeners or refresh.",
-				hint: "  ↑↓/click select · enter stop · esc close",
+				hint: "  ↑↓/click select · enter stop · a attach · r restart · esc close",
 				items,
 				actions,
+				onKey: (data, selectedValue) => {
+					if (!selectedValue) return undefined;
+					const row = parseRowValue(selectedValue, "stop");
+					if (!row) return undefined;
+					if (matchesKey(data, "a")) return `attach:${row.port}`;
+					if (matchesKey(data, "r")) return `restart:${row.pid ?? "none"}:${row.port}`;
+					return undefined;
+				},
 			},
 			done,
 		);
@@ -335,23 +157,62 @@ async function confirmStop(ctx: ExtensionContext, server: Server): Promise<boole
 	);
 }
 
+async function killServer(ctx: ExtensionContext, server: Server): Promise<boolean> {
+	const outcome = await stopPid(serverIdentity(server));
+	if (outcome.ok) {
+		ctx.ui.notify(`Stopped :${server.port} · PID ${server.pid}`, "info");
+		return true;
+	}
+	const stale = outcome.reason === RECYCLED_REASON;
+	ctx.ui.notify(
+		stale
+			? `Did not stop :${server.port}. ${outcome.reason}. Refreshing the list.`
+			: `Could not stop PID ${server.pid}: ${outcome.reason}`,
+		stale ? "warning" : "error",
+	);
+	return false;
+}
+
+async function restartServer(ctx: ExtensionContext, server: Server): Promise<void> {
+	if (server.pid === null) {
+		ctx.ui.notify(`No PID for :${server.port}. Nothing to restart.`, "warning");
+		return;
+	}
+	const plan = restartCommand(server);
+	if (!plan) {
+		ctx.ui.notify(`Cannot restart :${server.port}: the command line is unknown or not a plain executable.`, "warning");
+		return;
+	}
+	const ok = await ctx.ui.confirm("Restart server?", `PID ${server.pid} · ${server.command}\n${server.cwd}`);
+	if (!ok) return;
+	const outcome = await stopPid(serverIdentity(server));
+	if (!outcome.ok) {
+		ctx.ui.notify(`Did not restart :${server.port}. ${outcome.reason}`, "warning");
+		return;
+	}
+	await delay(300);
+	const pid = startDetached(plan);
+	ctx.ui.notify(
+		pid === null ? `Restart failed for :${server.port}.` : `Restarted ${plan.file} on :${server.port} · PID ${pid}`,
+		pid === null ? "error" : "info",
+	);
+	await delay(300);
+}
+
 async function manageServers(ctx: ExtensionContext, all: boolean): Promise<void> {
 	let openedOnce = false;
 	while (true) {
-		const { servers, error } = discover(ctx.cwd, all);
+		const { servers, base, error } = discoverServers(ctx.cwd, all);
 		if (error) {
 			ctx.ui.notify(error, "error");
 			return;
 		}
 		if (servers.length === 0 && !openedOnce) {
-			ctx.ui.notify(
-				all ? "No listening TCP servers." : "No project servers listening. Try /servers all.",
-				"info",
-			);
+			ctx.ui.notify(all ? "No listening TCP servers." : "No project servers listening. Try /servers all.", "info");
 			return;
 		}
 		openedOnce = true;
-		const choice = await chooseServer(ctx, servers, all);
+		const choice = await chooseServer(ctx, servers, base, all);
 		if (!choice || choice === "done") return;
 		if (choice === "refresh") continue;
 		if (choice === "toggleAll") {
@@ -359,75 +220,106 @@ async function manageServers(ctx: ExtensionContext, all: boolean): Promise<void>
 			continue;
 		}
 		if (choice === "killAll") {
-			const project = servers.filter((server) => server.project);
-			if (project.length === 0) continue;
-			const ok = await ctx.ui.confirm("Stop project servers?", `Stop ${project.length} server(s)?`);
+			const reachable = servers.filter((server) => server.project && server.pid !== null);
+			if (reachable.length === 0) continue;
+			const ok = await ctx.ui.confirm("Stop project servers?", `Stop ${reachable.length} server(s)?`);
 			if (!ok) continue;
-			const pids = [...new Set(project.map((server) => server.pid))];
-			const results = await Promise.allSettled(pids.map((pid) => stopPid(pid)));
-			const failed = results.filter((result) => result.status === "rejected").length;
+			const results = await Promise.all(reachable.map((server) => stopPid(serverIdentity(server))));
+			const failed = results.filter((result) => !result.ok).length;
+			const stale = results.some((result) => !result.ok && result.reason === RECYCLED_REASON);
 			ctx.ui.notify(
 				failed === 0
-					? `Stopped ${pids.length} project server(s).`
-					: `Stopped ${pids.length - failed}; failed ${failed}.`,
+					? `Stopped ${reachable.length} project server(s).`
+					: `Stopped ${reachable.length - failed}; failed ${failed}${stale ? " · list changed, refreshed" : ""}.`,
 				failed === 0 ? "info" : "warning",
 			);
 			await delay(300);
 			continue;
 		}
-		const match = /^stop:(\d+):(\d+)$/.exec(choice);
-		if (!match) continue;
-		const pid = Number(match[1]);
-		const port = Number(match[2]);
-		const server = servers.find((item) => item.pid === pid && item.port === port);
-		if (!server) continue;
-		if (!(await confirmStop(ctx, server))) continue;
-		try {
-			await stopPid(server.pid);
-			ctx.ui.notify(`Stopped :${server.port} · PID ${server.pid}`, "info");
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			ctx.ui.notify(`Could not stop PID ${server.pid}: ${message}`, "error");
+		if (choice.startsWith("attach:")) {
+			const port = Number(choice.slice("attach:".length));
+			const server = servers.find((item) => item.port === port);
+			if (server) await showServer(ctx, server);
+			continue;
 		}
+		if (choice.startsWith("restart:")) {
+			const row = parseRowValue(choice, "restart");
+			const server = row && servers.find((item) => item.pid === row.pid && item.port === row.port);
+			if (server) await restartServer(ctx, server);
+			continue;
+		}
+		const row = parseRowValue(choice, "stop");
+		if (!row) continue;
+		const server = servers.find((item) => item.pid === row.pid && item.port === row.port);
+		if (!server) continue;
+		if (server.pid === null) {
+			ctx.ui.notify(`:${server.port} is ownerless (root or kernel). Nothing to stop.`, "warning");
+			continue;
+		}
+		if (!(await confirmStop(ctx, server))) continue;
+		await killServer(ctx, server);
 		await delay(300);
 	}
 }
 
 export default function servers(pi: ExtensionAPI): void {
 	let serverTouched = false;
+	let knownProjectPids = new Set<number>();
 
-	pi.on("before_agent_start", async (event) => {
-		if (event.messageType === "user") serverTouched = false;
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (event.messageType !== "user") return;
+		serverTouched = false;
+		knownProjectPids = projectPids(discoverServers(ctx.cwd, false).servers);
 	});
 
-	pi.on("tool_call", async (event) => {
-		if (isToolCallEventType("bash", event) || isToolCallEventType("powershell", event)) {
-			if (DEV_SERVER_COMMAND.test(event.input.command)) serverTouched = true;
-		}
+	pi.on("tool_result", async (event, ctx) => {
+		if (!isBashToolResult(event) && !isPowerShellToolResult(event)) return;
+		const command = typeof event.input.command === "string" ? event.input.command : "";
+		if (!DEV_SERVER_COMMAND.test(command)) return;
+		if (event.isError) return;
+		const { servers: current } = discoverServers(ctx.cwd, false);
+		if (shouldArmServerTouched({ isError: event.isError, before: knownProjectPids, current })) serverTouched = true;
+		knownProjectPids = projectPids(current);
 	});
 
 	pi.on("agent_settled", async (_event, ctx) => {
 		if (!serverTouched) return;
 		serverTouched = false;
 		if (!ctx.hasUI) return;
-		const { servers } = discover(ctx.cwd, false);
-		if (servers.length === 0) return;
-		const summary = servers
+		const { servers: running } = discoverServers(ctx.cwd, false);
+		if (running.length === 0) return;
+		const summary = running
 			.slice(0, 3)
 			.map((server) => `:${server.port} ${server.name}`)
 			.join(" · ");
-		const extra = servers.length > 3 ? ` +${servers.length - 3}` : "";
+		const extra = running.length > 3 ? ` +${running.length - 3}` : "";
 		ctx.ui.notify(`Dev server still running: ${summary}${extra} · /servers`, "warning");
 	});
 
 	pi.registerCommand("servers", {
-		description: "Inspect and stop project dev servers; /servers all shows every listener",
+		description: "Inspect, stop, restart and attach to project servers; /servers all shows every listener",
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI) {
 				ctx.ui.notify("/servers needs the interactive TUI.", "warning");
 				return;
 			}
-			await manageServers(ctx, args.trim() === "all");
+			const target = args.trim();
+			if (target.startsWith("attach")) {
+				const port = Number(target.replace(/^attach:?\s*/, "").replace(/^:/, ""));
+				if (!Number.isSafeInteger(port) || port <= 0) {
+					ctx.ui.notify("Usage: /servers attach :<port>", "warning");
+					return;
+				}
+				const { servers: running } = discoverServers(ctx.cwd, true);
+				const server = running.find((item) => item.port === port);
+				if (!server) {
+					ctx.ui.notify(`No listener on :${port}. Try /servers all.`, "warning");
+					return;
+				}
+				await showServer(ctx, server);
+				return;
+			}
+			await manageServers(ctx, target === "all");
 		},
 	});
 }

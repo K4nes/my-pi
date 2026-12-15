@@ -1,173 +1,55 @@
 import { spawn } from "node:child_process";
-import { statSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+	credentialUrlReason,
+	harvestTargets,
+	osc8Link,
+	planOpenCommand,
+	requiresConfirmation,
+	resolveTarget,
+	type OpenTarget,
+} from "./resolver.ts";
 
-export interface OpenTarget {
-	kind: "url" | "file";
-	target: string;
-	display: string;
+export {
+	credentialUrlReason,
+	harvestTargets,
+	isNumericHost,
+	osc8Link,
+	parseFileJump,
+	planOpenCommand,
+	requiresConfirmation,
+	resolveTarget,
+	stripUrlPunctuation,
+} from "./resolver.ts";
+export type { FileJump, LaunchCommand, OpenTarget, Provenance } from "./resolver.ts";
+
+interface TargetRefusal {
+	content: { type: "text"; text: string }[];
+	details: { opened: false; kind: OpenTarget["kind"]; target: string; reason: string };
 }
 
-const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/gi;
-const FILE_PATTERN =
-	/(?:^|[\s"'`(])((?:~\/|\/|\.{1,2}\/|[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-][^\s<>"'`]*?\.(?:html?|xhtml|png|jpe?g|gif|webp|svg|pdf))(?=$|[\s.,;:!?)\]])/gim;
-
-/** Trim trailing sentence punctuation while preserving balanced parentheses in URLs (e.g. Wikipedia). */
-export function stripUrlPunctuation(value: string): string {
-	let out = value;
-	while (out.length > 0) {
-		const last = out[out.length - 1];
-		if (/[.,;:!?'"}>]/.test(last)) {
-			out = out.slice(0, -1);
-			continue;
-		}
-		if (last === ")") {
-			const opens = (out.match(/\(/g) ?? []).length;
-			const closes = (out.match(/\)/g) ?? []).length;
-			if (closes > opens) {
-				out = out.slice(0, -1);
-				continue;
-			}
-		}
-		if (last === "]") {
-			const opens = (out.match(/\[/g) ?? []).length;
-			const closes = (out.match(/\]/g) ?? []).length;
-			if (closes > opens) {
-				out = out.slice(0, -1);
-				continue;
-			}
-		}
-		break;
-	}
-	return out;
+function refusal(target: OpenTarget, reason: string): TargetRefusal {
+	return { content: [{ type: "text", text: `Not opened: ${reason}` }], details: { opened: false, kind: target.kind, target: target.target, reason } };
 }
 
-function expandHome(value: string): string {
-	if (value === "~") return homedir();
-	if (value.startsWith("~/")) return resolve(homedir(), value.slice(2));
-	return value;
+function targetWithPosition(target: OpenTarget): string {
+	if (target.line === undefined) return target.display;
+	const line = `:${target.line}`;
+	return target.col === undefined ? `${target.display}${line}` : `${target.display}${line}:${target.col}`;
 }
 
-function existingFile(value: string, cwd: string): string | null {
-	const expanded = expandHome(value);
-	const path = isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
+function targetHost(target: OpenTarget): string {
+	if (target.kind !== "url") return target.target;
 	try {
-		statSync(path);
-		return path;
+		return new URL(target.target).host;
 	} catch {
-		return null;
+		return target.target;
 	}
-}
-
-export function resolveTarget(raw: string, cwd: string): OpenTarget | null {
-	let value = raw.trim();
-	if (!value) return null;
-	const markdownLink = /^\[[^\]]*\]\(([^)]+)\)$/.exec(value);
-	if (markdownLink) value = markdownLink[1].trim();
-	if ((value.startsWith("<") && value.endsWith(">")) || (value.startsWith("`") && value.endsWith("`"))) {
-		value = value.slice(1, -1).trim();
-	}
-	value = value.replace(/^@/, "");
-
-	if (/^file:\/\//i.test(value)) {
-		try {
-			const filePath = fileURLToPath(value);
-			const path = existingFile(filePath, cwd);
-			if (path) return { kind: "file", target: path, display: path };
-		} catch {
-			return null;
-		}
-	}
-	if (/^https?:\/\//i.test(value)) {
-		try {
-			const url = new URL(value);
-			if (url.protocol === "http:" || url.protocol === "https:") {
-				return { kind: "url", target: url.href, display: url.href };
-			}
-		} catch {
-			return null;
-		}
-	}
-	if (/^[a-z]:[\\/]/i.test(value)) {
-		const path = existingFile(value, cwd);
-		if (path) return { kind: "file", target: path, display: path };
-	}
-
-	// Check host:port shorthands BEFORE rejecting unknown URI schemes, because
-	// `localhost:3000` and `example.com:8080` match `[a-z][a-z0-9+.-]*:`.
-	const isLocalhost = /^localhost(?::\d+)?(?:[/?#].*)?$/i.test(value);
-	const isBareDomain = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?::\d+)?(?:[/?#].*)?$/i.test(value);
-	if (!isLocalhost && !isBareDomain && /^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
-
-	const path = existingFile(value, cwd);
-	if (path) return { kind: "file", target: path, display: path };
-
-	if (/\.(?:html?|xhtml|png|jpe?g|gif|webp|svg|pdf)$/i.test(value)) return null;
-	if (/^www\./i.test(value)) value = `https://${value}`;
-	else if (isLocalhost) value = `http://${value}`;
-	else if (isBareDomain) value = `https://${value}`;
-	try {
-		const url = new URL(value);
-		if (url.protocol === "http:" || url.protocol === "https:") {
-			return { kind: "url", target: url.href, display: url.href };
-		}
-	} catch {
-		return null;
-	}
-	return null;
-}
-
-function messageText(message: unknown): string {
-	if (!message || typeof message !== "object") return "";
-	const content = (message as { content?: unknown }).content;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
-	for (const part of content) {
-		if (!part || typeof part !== "object") continue;
-		const record = part as { type?: unknown; text?: unknown };
-		if (record.type === "text" && typeof record.text === "string") parts.push(record.text);
-	}
-	return parts.join("\n");
-}
-
-function collectTargets(ctx: ExtensionContext): OpenTarget[] {
-	const targets: OpenTarget[] = [];
-	const seen = new Set<string>();
-	const entries = ctx.sessionManager.getBranch();
-	for (const entry of [...entries].reverse()) {
-		if (!entry || typeof entry !== "object") continue;
-		const record = entry as { type?: unknown; message?: unknown; content?: unknown };
-		let text = "";
-		if (record.type === "message") text = messageText(record.message);
-		else if (record.type === "custom_message" && typeof record.content === "string") text = record.content;
-		if (!text) continue;
-
-		const withoutUrls = text.replace(URL_PATTERN, " ");
-		for (const match of text.matchAll(URL_PATTERN)) {
-			const target = stripUrlPunctuation(match[0]);
-			const resolved = resolveTarget(target, ctx.cwd);
-			if (!resolved || seen.has(resolved.target)) continue;
-			seen.add(resolved.target);
-			targets.push(resolved);
-			if (targets.length >= 20) return targets;
-		}
-		for (const match of withoutUrls.matchAll(FILE_PATTERN)) {
-			const resolved = resolveTarget(match[1], ctx.cwd);
-			if (!resolved || seen.has(resolved.target)) continue;
-			seen.add(resolved.target);
-			targets.push(resolved);
-			if (targets.length >= 20) return targets;
-		}
-	}
-	return targets;
 }
 
 async function chooseTarget(ctx: ExtensionContext): Promise<OpenTarget | undefined> {
-	const targets = collectTargets(ctx);
+	const targets = harvestTargets(ctx.sessionManager.getBranch(), ctx.cwd);
 	if (targets.length === 1) return targets[0];
 	if (targets.length > 1 && ctx.hasUI) {
 		const labels = targets.map(
@@ -181,26 +63,24 @@ async function chooseTarget(ctx: ExtensionContext): Promise<OpenTarget | undefin
 	if (!ctx.hasUI) return undefined;
 	const value = await ctx.ui.input("Open URL or file", "https://… or /path/to/file");
 	if (!value) return undefined;
+	const reason = credentialUrlReason(value);
+	if (reason) {
+		ctx.ui.notify(reason, "error");
+		return undefined;
+	}
 	const resolved = resolveTarget(value, ctx.cwd);
 	if (!resolved) ctx.ui.notify(`Cannot open: ${value}`, "error");
 	return resolved ?? undefined;
 }
 
-function launcher(target: OpenTarget): { command: string; args: string[] } {
-	if (process.env.TERMUX_VERSION) {
-		return target.kind === "url"
-			? { command: "termux-open-url", args: [target.target] }
-			: { command: "termux-open", args: [target.target] };
-	}
-	if (process.platform === "darwin") return { command: "open", args: [target.target] };
-	if (process.platform === "win32") {
-		return { command: "rundll32", args: ["url.dll,FileProtocolHandler", target.target] };
-	}
-	return { command: "xdg-open", args: [target.target] };
+async function confirmTarget(target: OpenTarget, ctx: ExtensionContext): Promise<boolean> {
+	if (!requiresConfirmation(target)) return true;
+	if (!ctx.hasUI) return false;
+	return ctx.ui.confirm(`Open ${targetHost(target)}?`, `${target.target}\nSource: tool output, not verified by you.`);
 }
 
 async function openExternal(target: OpenTarget): Promise<void> {
-	const { command, args } = launcher(target);
+	const { command, args } = planOpenCommand(target, process.platform, process.env);
 	const { promise, resolve: done, reject } = Promise.withResolvers<void>();
 	const child = spawn(command, args, {
 		stdio: "ignore",
@@ -227,7 +107,7 @@ async function openExternal(target: OpenTarget): Promise<void> {
 async function openAndNotify(target: OpenTarget, ctx: ExtensionContext): Promise<void> {
 	try {
 		await openExternal(target);
-		ctx.ui.notify(`Opened ${target.display}`, "info");
+		ctx.ui.notify(`Opened ${osc8Link(targetWithPosition(target), target.target)}`, "info");
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		ctx.ui.notify(`Could not open ${target.display}: ${message}`, "error");
@@ -239,7 +119,12 @@ export default function open(pi: ExtensionAPI): void {
 		description: "Open the latest URL or file in the system browser/default app",
 		handler: async (ctx) => {
 			const target = await chooseTarget(ctx);
-			if (target) await openAndNotify(target, ctx);
+			if (!target) return;
+			if (!(await confirmTarget(target, ctx))) {
+				ctx.ui.notify(`Skipped ${target.display}`, "warning");
+				return;
+			}
+			await openAndNotify(target, ctx);
 		},
 	});
 
@@ -248,6 +133,11 @@ export default function open(pi: ExtensionAPI): void {
 		handler: async (args, ctx) => {
 			const raw = args.trim();
 			if (raw) {
+				const reason = credentialUrlReason(raw);
+				if (reason) {
+					ctx.ui.notify(reason, "error");
+					return;
+				}
 				const target = resolveTarget(raw, ctx.cwd);
 				if (!target) {
 					ctx.ui.notify(`Cannot open: ${raw}`, "error");
@@ -261,7 +151,58 @@ export default function open(pi: ExtensionAPI): void {
 				if (!ctx.hasUI) ctx.ui.notify("No URL or file found to open.", "warning");
 				return;
 			}
+			if (!(await confirmTarget(target, ctx))) {
+				ctx.ui.notify(`Skipped ${target.display}`, "warning");
+				return;
+			}
 			await openAndNotify(target, ctx);
+		},
+	});
+
+	pi.registerTool({
+		name: "open_target",
+		label: "Open target",
+		description:
+			"Open a URL or local file in the system handler. Accepts host:port, [::1]:port, file paths, and path:line[:col]. Confirms external URLs, refuses credential-bearing URLs, and jumps to a line in $VISUAL/$EDITOR when one is configured.",
+		promptSnippet: "Open a URL or local file in the OS handler, confirming external URLs",
+		promptGuidelines: [
+			"Use open_target only when the user asks to open something; a URL needs user approval or confirm: true.",
+			"Pass path:line or path:line:col to jump to a line in the user's editor.",
+		],
+		parameters: Type.Object({
+			target: Type.String({ description: "URL, host:port, file path, or path:line[:col]" }),
+			confirm: Type.Optional(
+				Type.Boolean({ description: "The user already approved opening this external URL." }),
+			),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const raw = params.target.trim();
+			if (!raw) throw new Error("No target provided.");
+			const blocked = credentialUrlReason(raw);
+			if (blocked) throw new Error(blocked);
+			const target = resolveTarget(raw, ctx.cwd);
+			if (!target) throw new Error(`Cannot open: ${raw}`);
+			if (target.kind === "url" && params.confirm !== true) {
+				if (!ctx.hasUI) {
+					return refusal(
+						target,
+						`opening ${target.target} needs user approval and no UI is attached. Ask the user, then call open_target with confirm: true.`,
+					);
+				}
+				if (!(await ctx.ui.confirm(`Open ${targetHost(target)}?`, target.target))) {
+					return refusal(target, "the user declined to open it.");
+				}
+			}
+			try {
+				await openExternal(target);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				throw new Error(`Could not open ${target.display}: ${message}`);
+			}
+			return {
+				content: [{ type: "text", text: `Opened ${targetWithPosition(target)}` }],
+				details: { opened: true, kind: target.kind, target: target.target, line: target.line, col: target.col },
+			};
 		},
 	});
 }
