@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { AGENT_NAMES, PROFILES } from "./config.ts";
 
@@ -33,13 +33,11 @@ export interface ParseResult {
 
 const DEFAULT_TOOLS: ToolName[] = ["read", "grep", "find", "ls"];
 
-function frontmatter(text: string): { meta: Map<string, string>; body: string } {
-	const normalized = text.replaceAll("\r\n", "\n");
-	if (!normalized.startsWith("---\n")) return { meta: new Map(), body: normalized.trim() };
-	const end = normalized.indexOf("\n---", 4);
-	if (end === -1) return { meta: new Map(), body: normalized.trim() };
+/** A fence is a line that holds nothing but `---`, so `--- extra` is prompt text. */
+const FENCE = /^---[ \t]*$/;
+
+function parseMeta(lines: string[]): Map<string, string> {
 	const meta = new Map<string, string>();
-	const lines = normalized.slice(4, end).split("\n");
 	for (let i = 0; i < lines.length; i++) {
 		const match = /^([a-z0-9_-]+):[ \t]*(.*)$/i.exec(lines[i]!);
 		if (!match) continue;
@@ -57,7 +55,17 @@ function frontmatter(text: string): { meta: Map<string, string>; body: string } 
 		}
 		if (items.length) meta.set(match[1]!.toLowerCase(), items.join(","));
 	}
-	return { meta, body: normalized.slice(normalized.indexOf("\n", end + 1) + 1).trim() };
+	return meta;
+}
+
+/** Split YAML frontmatter from the body, tolerating a missing newline after the closing fence. */
+function frontmatter(text: string): { meta: Map<string, string>; body: string } {
+	const normalized = text.replaceAll("\r\n", "\n");
+	const lines = normalized.split("\n");
+	if (!FENCE.test(lines[0] ?? "")) return { meta: new Map(), body: normalized.trim() };
+	const end = lines.findIndex((line, index) => index > 0 && FENCE.test(line));
+	if (end === -1) return { meta: new Map(), body: normalized.trim() };
+	return { meta: parseMeta(lines.slice(1, end)), body: lines.slice(end + 1).join("\n").trim() };
 }
 
 function listValue(value: string | undefined): string[] | undefined {
@@ -73,8 +81,9 @@ function listValue(value: string | undefined): string[] | undefined {
 
 function booleanValue(value: string | undefined): boolean | undefined {
 	if (value === undefined) return undefined;
-	if (value === "true") return true;
-	if (value === "false") return false;
+	const normalized = value.trim().replace(/^["']|["']$/g, "").toLowerCase();
+	if (normalized === "true") return true;
+	if (normalized === "false") return false;
 	return undefined;
 }
 
@@ -204,6 +213,9 @@ export function serializeAgentDefinition(agent: AgentDefinition): string {
 }
 
 export function writeAgentDefinition(agentsDir: string, agent: AgentDefinition): string {
+	if (!validAgentName(agent.name)) {
+		throw new Error(`Invalid agent name "${agent.name}": use lowercase letters, digits, and dashes.`);
+	}
 	mkdirSync(agentsDir, { recursive: true });
 	const target = join(agentsDir, `${agent.name}.md`);
 	const tmp = `${target}.${process.pid}.tmp`;
@@ -212,8 +224,24 @@ export function writeAgentDefinition(agentsDir: string, agent: AgentDefinition):
 	return target;
 }
 
-export function deleteAgentDefinition(agentsDir: string, name: string): void {
-	const target = join(agentsDir, `${name}.md`);
-	if (!existsSync(target)) throw new Error(`No user agent file for ${name}`);
-	rmSync(target);
+function insideDirectory(directory: string, target: string): boolean {
+	const rel = relative(resolve(directory), resolve(target));
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Delete the file recorded on `path`, so a name that differs from the file name still deletes. */
+export function deleteAgentDefinition(
+	agentsDir: string,
+	target: string | Pick<AgentDefinition, "name" | "path">,
+): string {
+	const name = typeof target === "string" ? target : target.name;
+	const recorded = typeof target === "string" ? undefined : target.path;
+	const known = recorded ?? loadAgentRegistry(agentsDir).agents.find((agent) => agent.name === name)?.path;
+	const path = resolve(known ?? join(agentsDir, `${name}.md`));
+	if (!insideDirectory(agentsDir, path) || !path.endsWith(".md")) {
+		throw new Error(`Refusing to delete ${name}: ${path} is not a user agent file in ${agentsDir}.`);
+	}
+	if (!existsSync(path)) throw new Error(`No user agent file for ${name}.`);
+	rmSync(path);
+	return path;
 }

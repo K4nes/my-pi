@@ -3,7 +3,9 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import type { Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { clipTaskOutput } from "./artifacts.ts";
 import { type AgentName, loadConfigs, maxConcurrency, type Profile } from "./config.ts";
+import { type Invocation, resolveInvocation, resolvePermissionMode } from "./invocation.ts";
 import { loadAgents } from "./registry.ts";
 
 export interface Usage {
@@ -17,6 +19,17 @@ export interface Usage {
 	imageOutput?: number;
 }
 
+/** Where a delegate runs: the parent tree, or its own detached git worktree. */
+export type Isolation = "shared" | "worktree";
+
+export interface WorktreeSummary {
+	dir: string;
+	/** `git diff --stat` of the delegate's tree; empty when nothing changed. */
+	diffstat: string;
+	patchPath?: string;
+	applied?: { ok: boolean; conflict?: string };
+}
+
 export interface AgentResult {
 	agent: AgentName;
 	model: string | undefined;
@@ -25,7 +38,7 @@ export interface AgentResult {
 	/** Model reported on the child's messages; the configured name may be an alias. */
 	responseModel?: string;
 	task: string;
-	status: "running" | "completed" | "failed" | "aborted";
+	status: "running" | "completed" | "failed" | "skipped" | "aborted" | "timeout" | "budget";
 	output: string;
 	error: string | undefined;
 	toolCalls: number;
@@ -33,6 +46,12 @@ export interface AgentResult {
 	usage: Usage;
 	durationMs: number;
 	exitCode: number | null;
+	/** Attempts spent once a retrying scheduler is in play. */
+	attempts?: number;
+	retried?: boolean;
+	/** Full output, saved under the runs directory. */
+	artifactPath?: string;
+	worktree?: WorktreeSummary;
 }
 
 export interface AsyncDetails {
@@ -51,6 +70,13 @@ export interface TaskRequest {
 	agent: AgentName;
 	task: string;
 	context?: string;
+	/** Overrides the session cwd, which is how a worktree delegate is pointed at its tree. */
+	cwd?: string;
+	isolation?: Isolation;
+	/** Land the worktree patch in the parent tree once the delegate finishes. */
+	applyPatch?: boolean;
+	/** JSON Schema the delegate's output must satisfy. */
+	outputSchema?: Record<string, unknown>;
 }
 
 export function clip(text: string, limit: number): string {
@@ -77,12 +103,7 @@ export function invocation(args: string[]): { command: string; args: string[] } 
  * stdin rather than passed in argv to avoid `E2BIG` on large diffs and leaking
  * repository contents into `ps` output.
  */
-export function childArgs(
-	profile: Profile,
-	systemPrompt: string,
-	model: string | undefined,
-	thinking: string | undefined,
-): string[] {
+export function childArgs(invocation: Invocation): string[] {
 	const args = [
 		"--mode",
 		"json",
@@ -93,12 +114,12 @@ export function childArgs(
 		"--no-approve",
 		"--no-skills",
 		"--tools",
-		profile.tools.join(","),
+		invocation.tools.join(","),
 		"--append-system-prompt",
-		systemPrompt,
+		invocation.systemPrompt,
 	];
-	if (model) args.push("--model", model);
-	if (thinking) args.push("--thinking", thinking);
+	if (invocation.model) args.push("--model", invocation.model);
+	if (invocation.thinking) args.push("--thinking", invocation.thinking);
 	return args;
 }
 
@@ -255,8 +276,9 @@ export interface PreparedTask {
 	profile: Profile;
 	cwd: string;
 	model: string | undefined;
-	thinking: string;
+	thinking: string | undefined;
 	systemPrompt: string;
+	invocation: Invocation;
 	args: string[];
 	prompt: string;
 	started: number;
@@ -302,18 +324,22 @@ export async function prepareTask(
 		systemPrompt: definition.body,
 	};
 	const config = configs[request.agent];
-	const cwd = ctx.cwd;
-	const model =
-		config?.model?.trim() ||
-		definition.model?.trim() ||
-		(ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined);
+	const cwd = request.cwd ?? ctx.cwd;
 	const configuredThinking = config?.thinking?.trim() || definition.thinking?.trim();
-	const thinking =
-		configuredThinking && configuredThinking !== "inherit" ? configuredThinking : pi.getThinkingLevel();
-	const extraPrompt = config?.prompt?.trim();
-	const systemPrompt = extraPrompt
-		? `${profile.systemPrompt}\n\nAdditional instructions from the parent:\n${extraPrompt}`
-		: profile.systemPrompt;
+	const resolution = resolveInvocation({
+		systemPrompt: profile.systemPrompt,
+		...(config?.prompt?.trim() ? { extraPrompt: config.prompt.trim() } : {}),
+		...(config?.model?.trim() || definition.model?.trim()
+			? { model: config?.model?.trim() || definition.model?.trim() }
+			: {}),
+		...(ctx.model ? { sessionModel: `${ctx.model.provider}/${ctx.model.id}` } : {}),
+		...(configuredThinking && configuredThinking !== "inherit" ? { thinking: configuredThinking } : {}),
+		parentThinking: pi.getThinkingLevel(),
+		tools: profile.tools,
+		writes: profile.writes,
+		permissionMode: resolvePermissionMode(ctx),
+	});
+	const model = resolution.ok ? resolution.invocation.model : undefined;
 	const started = Date.now();
 	const partial: PartialState = {
 		text: "",
@@ -345,6 +371,10 @@ export async function prepareTask(
 		exitCode,
 	});
 
+	if (!resolution.ok) return { ok: false, result: snapshot("failed", resolution.error) };
+	const invocation = resolution.invocation;
+	const { thinking, systemPrompt } = invocation;
+
 	if (signal?.aborted) return { ok: false, result: snapshot("aborted", "Subagent was aborted before starting.") };
 	onProgress?.(snapshot("running"));
 
@@ -375,7 +405,8 @@ export async function prepareTask(
 			model,
 			thinking,
 			systemPrompt,
-			args: childArgs(profile, systemPrompt, model, thinking),
+			invocation,
+			args: childArgs(invocation),
 			prompt,
 			started,
 			partial,
@@ -393,7 +424,8 @@ export async function runTask(
 ): Promise<AgentResult> {
 	const prepared = await prepareTask(pi, ctx, request, signal, onProgress);
 	if (!prepared.ok) return prepared.result;
-	const { cwd, args, prompt, partial, snapshot } = prepared.task;
+	const { cwd, args, prompt, partial, snapshot, invocation } = prepared.task;
+	const childEnv = Object.keys(invocation.env).length > 0 ? { ...process.env, ...invocation.env } : undefined;
 	const child = invocation(args);
 	const controller = new AbortController();
 	let timedOut = false;
@@ -426,10 +458,11 @@ export async function runTask(
 	let proc: ChildProcess;
 	try {
 		proc = spawn(child.command, child.args, {
-			cwd: ctx.cwd,
+			cwd,
 			shell: false,
 			detached: process.platform !== "win32",
 			stdio: ["pipe", "pipe", "pipe"],
+			...(childEnv ? { env: childEnv } : {}),
 		});
 	} catch (error) {
 		finish(snapshot("failed", error instanceof Error ? error.message : String(error)));
@@ -518,15 +551,19 @@ export async function runPool<T>(
 	return results;
 }
 
-export function formatResult(result: AgentResult): string {
+/** `budget` clips this section and points at `artifactPath` for the rest. */
+export function formatResult(result: AgentResult, budget?: number): string {
 	const seconds = (result.durationMs / 1_000).toFixed(1);
 	const usage =
 		result.usage.input + result.usage.output > 0 ? ` · ↑${result.usage.input} ↓${result.usage.output}` : "";
-	const header = `## ${result.agent}${result.model ? ` · ${result.model}` : ""} · ${result.status} · ${seconds}s${usage}`;
-	const body =
+	const retried = (result.attempts ?? 1) > 1 ? ` · ↻${result.attempts}` : "";
+	const where = result.artifactPath ? ` · ${result.artifactPath}` : "";
+	const header = `## ${result.agent}${result.model ? ` · ${result.model}` : ""} · ${result.status}${retried} · ${seconds}s${usage}${where}`;
+	const raw =
 		result.status === "completed"
 			? result.output || "(no output)"
 			: [result.error, result.output].filter(Boolean).join("\n\n") || "(no output)";
+	const body = budget === undefined ? raw : clipTaskOutput(raw, budget, result.artifactPath).text;
 	return `${header}\n\n${body}`;
 }
 
@@ -623,13 +660,22 @@ export function creditUsage(
 	return credited;
 }
 
+/** Unknown agents count as writers. */
+export function agentWrites(agent: string): boolean {
+	return loadAgents().agents.find((entry) => entry.name === agent)?.writes ?? true;
+}
+
+/** True when any task in the batch can write files; unknown agents count as writers. */
+export function hasWriter(requests: TaskRequest[]): boolean {
+	const known = new Map(loadAgents().agents.map((agent) => [agent.name, agent]));
+	return requests.some((request) => known.get(request.agent)?.writes ?? true);
+}
+
 /**
  * Determine safe concurrency for a batch: up to 4 read-only tasks run in
  * parallel, while any batch containing a writer (`worker`) serializes so
  * readers never observe half-written files.
  */
 export function batchConcurrency(requests: TaskRequest[], cap = maxConcurrency()): number {
-	const known = new Map(loadAgents().agents.map((agent) => [agent.name, agent]));
-	const hasWriter = requests.some((request) => known.get(request.agent)?.writes ?? true);
-	return hasWriter ? 1 : Math.min(cap, requests.length);
+	return hasWriter(requests) ? 1 : Math.min(cap, requests.length);
 }

@@ -9,6 +9,7 @@ import { type SettledRun, formatSettleLine } from "./async.ts";
 export class ResultMailbox {
 	private readonly pending: SettledRun[] = [];
 	private timer: NodeJS.Timeout | undefined;
+	private disposed = false;
 
 	private readonly deliver: (message: string, count: number) => void;
 	private readonly delayMs: number;
@@ -19,13 +20,14 @@ export class ResultMailbox {
 	}
 
 	push(run: SettledRun): void {
+		if (this.disposed) return;
 		this.pending.push(run);
 		if (this.timer) return;
 		this.timer = setTimeout(() => this.flush(), this.delayMs);
 		this.timer.unref?.();
 	}
 
-	/** Sends everything pending now. Called on settle debounce and on shutdown. */
+	/** Sends everything pending now. A host that went away drops the burst instead of throwing. */
 	flush(): void {
 		if (this.timer) {
 			clearTimeout(this.timer);
@@ -33,7 +35,17 @@ export class ResultMailbox {
 		}
 		if (this.pending.length === 0) return;
 		const runs = this.pending.splice(0);
-		this.deliver(runs.map(formatSettleLine).join("\n\n"), runs.length);
+		try {
+			this.deliver(runs.map(formatSettleLine).join("\n\n"), runs.length);
+		} catch {
+			// Host went away; the tool result still carries the run.
+		}
+	}
+
+	/** Flushes what is buffered, then drops later settlements. */
+	dispose(): void {
+		this.flush();
+		this.disposed = true;
 	}
 
 	get size(): number {

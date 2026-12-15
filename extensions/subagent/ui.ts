@@ -14,11 +14,15 @@ import {
 	setMaxConcurrency,
 	THINKING_LEVELS,
 } from "./config.ts";
+import type { BatchRegistry } from "./registry-batches.ts";
 import {
 	type AgentDefinition,
 	agentsDir,
 	deleteAgentDefinition,
 	loadAgentRegistry,
+	parseAgentDefinition,
+	serializeAgentDefinition,
+	validAgentName,
 	writeAgentDefinition,
 } from "./registry.ts";
 
@@ -106,9 +110,69 @@ async function choosePrompt(configs: AgentConfigs, agent: AgentName, ctx: Extens
 	setAgentConfig(configs, agent, next, ctx);
 }
 
+function ageOf(createdAt: number): string {
+	const seconds = Math.max(0, Math.round((Date.now() - createdAt) / 1_000));
+	if (seconds < 60) return `${seconds}s`;
+	if (seconds < 3_600) return `${Math.round(seconds / 60)}m`;
+	return `${Math.round(seconds / 3_600)}h`;
+}
+
+async function showRunsPanel(registry: BatchRegistry, ctx: ExtensionContext): Promise<void> {
+	while (true) {
+		const batches = registry.list();
+		const active = batches.filter((batch) => batch.state === "running").length;
+		const choice = await ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
+			const items: MenuItem[] = batches.map((batch) => ({
+				value: `batch:${batch.id}`,
+				cells: [
+					theme.fg(batch.state === "running" ? "accent" : "dim", batch.id),
+					theme.fg("text", `${batch.done}/${batch.total}`),
+					theme.fg(batch.state === "running" ? "text" : "dim", batch.state),
+					theme.fg("dim", ageOf(batch.createdAt)),
+				],
+			}));
+			return new MenuPanel(
+				tui,
+				theme,
+				{
+					title: "Subagent runs",
+					subtitle: `${active} active · ${batches.length} recent · enter a batch to cancel it`,
+					headers: ["Batch", "Tasks", "State", "Age"].map((header) => theme.fg("dim", header)),
+					widths: [0, 7, 9, 6],
+					items,
+					emptyText: "no async batches this session",
+					actions: [
+						{ value: "cancelAll", label: theme.fg("warning", `✗ Cancel ${active} active`) },
+						{ value: "back", label: theme.fg("muted", "← Back") },
+					],
+					hint: "  ↑↓/click select · enter cancels a batch · esc back",
+				},
+				done,
+			);
+		});
+		if (!choice || choice === "back") return;
+		if (choice === "cancelAll") {
+			const cancelled = registry.cancelAll();
+			ctx.ui.notify(cancelled === 0 ? "No active batch." : `Cancelled ${cancelled} batch(es).`, "info");
+			continue;
+		}
+		if (!choice.startsWith("batch:")) continue;
+		const id = choice.slice("batch:".length);
+		const batch = registry.get(id);
+		if (!batch || batch.state !== "running") {
+			ctx.ui.notify(`Batch ${id} is not running.`, "info");
+			continue;
+		}
+		if (!(await ctx.ui.confirm(`Cancel ${id}?`, "Running tasks settle as aborted."))) continue;
+		registry.cancel(id);
+		ctx.ui.notify(`Cancelled ${id}.`, "info");
+	}
+}
+
 async function showMainPanel(
 	agents: AgentDefinition[],
 	configs: AgentConfigs,
+	activeRuns: number,
 	ctx: ExtensionContext,
 ): Promise<string | undefined> {
 	return ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
@@ -142,6 +206,7 @@ async function showMainPanel(
 					{ value: "newAgent", label: theme.fg("success", "+ New agent") },
 					{ value: "deleteAgent", label: theme.fg("warning", "− Delete agent") },
 					{ value: "concurrency", label: theme.fg("accent", `⇅ Concurrency: ${maxConcurrency()}`) },
+					{ value: "runs", label: theme.fg("accent", `▸ Runs: ${activeRuns} active`) },
 					{ value: "resetAll", label: theme.fg("warning", "↺ Reset all settings") },
 					{ value: "done", label: theme.fg("success", "✓ Done") },
 				],
@@ -159,23 +224,42 @@ const TOOL_PRESETS: Array<{ label: string; tools: AgentDefinition["tools"]; writ
 async function newAgent(ctx: ExtensionContext): Promise<string | undefined> {
 	const name = (await ctx.ui.input("Agent name", "lowercase, dashes only"))?.trim();
 	if (!name) return undefined;
+	if (!validAgentName(name)) {
+		ctx.ui.notify(`Not created: "${name}" is not a valid agent name. Use lowercase letters, digits, and dashes.`, "error");
+		return undefined;
+	}
+	const existing = loadAgentRegistry(agentsDir()).agents.find((agent) => agent.name === name);
+	if (existing) {
+		ctx.ui.notify(`Not created: an agent named ${name} already exists (${existing.source}).`, "error");
+		return undefined;
+	}
 	const description = (await ctx.ui.input("One-line description", "what this agent is for"))?.trim();
 	if (!description) return undefined;
 	const preset = await ctx.ui.select("Tools", TOOL_PRESETS.map((preset) => preset.label));
 	const tools = TOOL_PRESETS.find((entry) => entry.label === preset);
 	if (!tools) return undefined;
 	const body = await ctx.ui.editor("System prompt", "You are ...");
-	if (!body?.trim()) return undefined;
+	if (!body?.trim()) {
+		ctx.ui.notify("Not created: a system prompt is required.", "error");
+		return undefined;
+	}
+	const draft: AgentDefinition = {
+		name,
+		description,
+		tools: [...tools.tools],
+		writes: tools.writes,
+		diff: false,
+		body: body.trim(),
+		source: "user",
+	};
+	// Parse the serialized draft first, so a definition that would load as broken is never written.
+	const checked = parseAgentDefinition(serializeAgentDefinition(draft), `${name}.md`);
+	if (!checked.agent) {
+		ctx.ui.notify(`Not created: ${checked.error}`, "error");
+		return undefined;
+	}
 	try {
-		writeAgentDefinition(agentsDir(), {
-			name,
-			description,
-			tools: [...tools.tools],
-			writes: tools.writes,
-			diff: false,
-			body: body.trim(),
-			source: "user",
-		});
+		writeAgentDefinition(agentsDir(), checked.agent);
 		ctx.ui.notify(`Created agent ${name}. Run /reload to use it in the tool schema.`, "info");
 		return name;
 	} catch (error) {
@@ -192,10 +276,12 @@ async function deleteAgent(agents: AgentDefinition[], ctx: ExtensionContext): Pr
 	}
 	const picked = await ctx.ui.select("Delete which agent?", removable.map((agent) => agent.name));
 	if (!picked) return;
+	const target = removable.find((agent) => agent.name === picked);
+	if (!target) return;
 	const ok = await ctx.ui.confirm(`Delete ${picked}?`, "This removes the agent file only.");
 	if (!ok) return;
 	try {
-		deleteAgentDefinition(agentsDir(), picked);
+		deleteAgentDefinition(agentsDir(), target);
 		ctx.ui.notify(`Deleted ${picked}. Run /reload to drop it from the tool schema.`, "info");
 	} catch (error) {
 		ctx.ui.notify(`Could not delete ${picked}: ${error instanceof Error ? error.message : String(error)}`, "error");
@@ -264,15 +350,19 @@ async function configureAgent(configs: AgentConfigs, agent: AgentName, ctx: Exte
 	}
 }
 
-export async function configureSubagents(ctx: ExtensionContext): Promise<void> {
+export async function configureSubagents(ctx: ExtensionContext, registry: BatchRegistry): Promise<void> {
 	let configs = loadConfigs();
 	while (true) {
 		const { agents, warnings } = loadAgentRegistry(agentsDir());
 		if (warnings.length > 0) ctx.ui.notify(`Subagent registry: ${warnings[0]}`, "warning");
-		const choice = await showMainPanel(agents, configs, ctx);
+		const choice = await showMainPanel(agents, configs, registry.running().length, ctx);
 		if (!choice || choice === "done") return;
 		if (choice === "newAgent") {
 			await newAgent(ctx);
+			continue;
+		}
+		if (choice === "runs") {
+			await showRunsPanel(registry, ctx);
 			continue;
 		}
 		if (choice === "concurrency") {
