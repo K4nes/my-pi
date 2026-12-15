@@ -320,3 +320,31 @@ export function extractShellWriteTargets(command: string): string[] {
 	}
 	return [...new Set(targets)].filter((target) => target.length > 0 && target !== "/dev/null");
 }
+
+export const DEFAULT_SHELL_TIMEOUT_SECONDS = 180;
+export const SHELL_TIMEOUT_ENV = "PI_SHELL_DEFAULT_TIMEOUT_S";
+const MAX_SHELL_TIMEOUT_SECONDS = 2_147_483;
+
+export function resolveDefaultShellTimeoutSeconds(
+	env: Record<string, string | undefined> = process.env,
+): number | undefined {
+	const raw = env[SHELL_TIMEOUT_ENV]?.trim();
+	if (!raw) return DEFAULT_SHELL_TIMEOUT_SECONDS;
+	const lower = raw.toLowerCase();
+	if (lower === "0" || lower === "off" || lower === "false" || lower === "none") return undefined;
+	const parsed = Number(raw);
+	if (!Number.isFinite(parsed)) return DEFAULT_SHELL_TIMEOUT_SECONDS;
+	if (parsed <= 0) return undefined;
+	return Math.min(parsed, MAX_SHELL_TIMEOUT_SECONDS);
+}
+
+/** Mutates `input.timeout` in place when omitted, preserving explicit caller timeouts. */
+export function applyDefaultShellTimeout(
+	input: { timeout?: number },
+	timeoutSeconds: number | undefined,
+): boolean {
+	if (input.timeout !== undefined) return false;
+	if (timeoutSeconds === undefined || !Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) return false;
+	input.timeout = timeoutSeconds;
+	return true;
+}

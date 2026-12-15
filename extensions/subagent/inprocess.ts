@@ -5,6 +5,8 @@
 import {
 	type AgentSession,
 	DefaultResourceLoader,
+	type InlineExtension,
+	isToolCallEventType,
 	ModelRuntime,
 	SessionManager,
 	createAgentSession,
@@ -12,12 +14,28 @@ import {
 	type ThinkingLevel,
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { applyDefaultShellTimeout, resolveDefaultShellTimeoutSeconds } from "../shared/shell-utils.ts";
 import type { AgentResult } from "./runner.ts";
 import { prepareTask } from "./runner.ts";
 import type { AsyncTaskSpec, Launch } from "./async.ts";
 import { BudgetGovernor, type Breach } from "./budget.ts";
 import { THINKING_LEVELS } from "./config.ts";
 import { delegateResourceOptions } from "./invocation.ts";
+import { createIdleWatchdog, formatIdleStallError, resolveSubagentIdleMs } from "./watchdog.ts";
+
+/** Inline extension injected into extensionless delegates so hung shell commands time out natively. */
+export function createDelegateShellTimeoutExtension(timeoutSeconds: number): InlineExtension {
+	return {
+		name: "my-pi-subagent-shell-timeout",
+		hidden: true,
+		factory: (delegatePi) => {
+			delegatePi.on("tool_call", (event) => {
+				if (!isToolCallEventType("bash", event) && !isToolCallEventType("powershell", event)) return;
+				applyDefaultShellTimeout(event.input, timeoutSeconds);
+			});
+		},
+	};
+}
 
 function usageOf(messages: unknown[]): AgentResult["usage"] {
 	const total = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
@@ -61,6 +79,10 @@ export interface InProcessOptions {
 	maxBatchCostUsd?: number;
 	/** Wall-clock limit per delegate, matching the detached path. */
 	timeoutMs?: number;
+	/** Idle-activity abort limit; defaults to `PI_SUBAGENT_IDLE_MS` (180s). Pass `null` to disable. */
+	idleTimeoutMs?: number | null;
+	/** Default bash/powershell timeout in seconds; defaults to `PI_SHELL_DEFAULT_TIMEOUT_S` (180s). Pass `null` to disable. */
+	shellTimeoutSeconds?: number | null;
 	runtime?: Promise<ModelRuntime>;
 	/** Shared across one batch, so the batch caps and the spend report agree. */
 	governor?: BudgetGovernor;
@@ -93,9 +115,23 @@ export function createInProcessLaunch(
 			...(options.maxBatchCostUsd !== undefined ? { maxBatchCostUsd: options.maxBatchCostUsd } : {}),
 		});
 	const timeout = options.timeoutMs ?? 10 * 60_000;
+	const idleTimeoutMs = options.idleTimeoutMs === null ? undefined : (options.idleTimeoutMs ?? resolveSubagentIdleMs());
+	const shellTimeoutSeconds =
+		options.shellTimeoutSeconds === null ? undefined : (options.shellTimeoutSeconds ?? resolveDefaultShellTimeoutSeconds());
 	const onBatchBreach = options.onBatchBreach;
 	return (spec: AsyncTaskSpec, signal: AbortSignal) => ({
-		done: runInProcess(pi, ctx, spec, signal, runtimeFor, governor, timeout, onBatchBreach),
+		done: runInProcess(
+			pi,
+			ctx,
+			spec,
+			signal,
+			runtimeFor,
+			governor,
+			timeout,
+			idleTimeoutMs,
+			shellTimeoutSeconds,
+			onBatchBreach,
+		),
 	});
 }
 
@@ -107,6 +143,8 @@ async function runInProcess(
 	runtimeFor: () => Promise<ModelRuntime>,
 	governor: BudgetGovernor,
 	timeoutMs: number,
+	idleTimeoutMs: number | undefined,
+	shellTimeoutSeconds: number | undefined,
 	onBatchBreach: ((reason: string) => void) | undefined,
 ): Promise<AgentResult> {
 	const prepared = await prepareTask(pi, ctx, spec, signal);
@@ -134,7 +172,13 @@ async function runInProcess(
 	const thinking = task.thinking && (THINKING_LEVELS as readonly string[]).includes(task.thinking)
 		? (task.thinking as ThinkingLevel)
 		: undefined;
-	const loader = new DefaultResourceLoader(delegateResourceOptions(task.invocation, task.cwd, getAgentDir()));
+	const loader = new DefaultResourceLoader({
+		...delegateResourceOptions(task.invocation, task.cwd, getAgentDir()),
+		...(shellTimeoutSeconds !== undefined
+			? { extensionFactories: [createDelegateShellTimeoutExtension(shellTimeoutSeconds)] }
+			: {}),
+	});
+	await loader.reload();
 	let session: AgentSession;
 	try {
 		session = (
@@ -159,6 +203,7 @@ async function runInProcess(
 	let budgetError: string | undefined;
 	let batchError: string | undefined;
 	let timedOut = false;
+	let stalled = false;
 	const onAbort = () => {
 		void session.abort();
 	};
@@ -167,9 +212,21 @@ async function runInProcess(
 		void session.abort();
 	}, timeoutMs);
 	timer.unref?.();
+	const idleWatchdog = createIdleWatchdog(idleTimeoutMs, () => {
+		if (timedOut) return;
+		stalled = true;
+		void session.abort();
+	});
 	if (signal.aborted) onAbort();
 	else signal.addEventListener("abort", onAbort, { once: true });
 	const unsubscribe = session.subscribe((event) => {
+		idleWatchdog.touch();
+		if (event.type === "tool_execution_start") {
+			const toolName = (event as { toolName?: unknown }).toolName;
+			if (typeof toolName === "string" && toolName) task.partial.lastTool = toolName;
+			task.partial.toolCalls += 1;
+			return;
+		}
 		if (event.type !== "message_end") return;
 		const observed = governor.observe(spec.id, event.message);
 		if (observed.breach && budgetError === undefined) {
@@ -193,6 +250,9 @@ async function runInProcess(
 		task.partial.usage = usageOf(session.messages);
 		if (signal.aborted) return task.snapshot("aborted", "Subagent was aborted by the parent.");
 		if (timedOut) return task.snapshot("timeout", `Subagent timed out after ${Math.round(timeoutMs / 60_000)} minutes.`);
+		if (stalled && idleTimeoutMs !== undefined) {
+			return task.snapshot("timeout", formatIdleStallError(idleTimeoutMs, task.partial.lastTool));
+		}
 		if (batchError) return task.snapshot("budget", batchError);
 		if (budgetError) return task.snapshot("budget", budgetError);
 		if (last.stopReason === "error" || last.stopReason === "aborted") {
@@ -201,9 +261,15 @@ async function runInProcess(
 		return task.snapshot("completed", undefined, 0, last.text || "(no final text)");
 	} catch (error) {
 		task.partial.usage = usageOf(session.messages);
+		if (signal.aborted) return task.snapshot("aborted", "Subagent was aborted by the parent.");
+		if (timedOut) return task.snapshot("timeout", `Subagent timed out after ${Math.round(timeoutMs / 60_000)} minutes.`);
+		if (stalled && idleTimeoutMs !== undefined) {
+			return task.snapshot("timeout", formatIdleStallError(idleTimeoutMs, task.partial.lastTool));
+		}
 		return task.snapshot("failed", error instanceof Error ? error.message : String(error));
 	} finally {
 		clearTimeout(timer);
+		idleWatchdog.stop();
 		unsubscribe();
 		signal.removeEventListener("abort", onAbort);
 		session.dispose();

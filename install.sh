@@ -201,7 +201,7 @@ if (command === "plan-settings") {
 NODE
 
 # shared/ is first: a reload mid-swap pairs new feature code with new shared code.
-extensions="shared ask-user footer image-paste open permissions servers stream-perf subagent todos tool-rows web workbench"
+extensions="shared ask-user footer image-paste open permissions servers shell-timeout stream-perf subagent todos tool-rows web workbench"
 rels=""
 folders=""
 for name in $extensions; do

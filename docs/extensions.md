@@ -36,6 +36,7 @@ folders import it.
 | `todos/` | `/todos` | `todo` | Width-clamped widget above the editor, event-sourced journal, `dependsOn` blocking, completed archiving, todo watchdog. |
 | `subagent/` | `/subagents` | `subagent`, `subagent_cancel` | Sync subprocesses or async in-process `AgentSession` DAGs with `BatchRegistry` journals, `ResourceScheduler`, `isolation: "worktree"`, `BudgetGovernor`, artifacts, and `outputSchema`. |
 | `servers/` | `/servers` | — | Cross-platform listener discovery (`/proc` socket inodes, Win32, macOS), TOCTOU-proof kill, HTTP/TCP health probes, attach/restart, `tool_result` PID-delta warnings. |
+| `shell-timeout/` | — | — | Sets a default `timeout` (`PI_SHELL_DEFAULT_TIMEOUT_S`, default `180`s; `0`/`off` disables) on `bash`/`powershell` `tool_call` events that omit `timeout`. |
 | `permissions/` | `/permissions` | — | Lightweight opt-in guardrail (`full` default zero-overhead; `ask`/`auto`/`strict` gate writes and common shell write targets; seeds from `PI_DEV_PERMISSION_MODE`). |
 | `web/` | `/web` | `web_search`, `web_fetch`, `web_fetch_many` | Pinned-IP fetch + linear HTML-to-Markdown + disk LRU 304 cache; parallel 3-engine search with RRF and golden self-tests. |
 | `ask-user/` | — | `ask_user` | Clamped single/multi-question panel, digit-select + Enter confirm, inline `Other…`, `pi-ask` session logging. |

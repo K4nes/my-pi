@@ -389,6 +389,7 @@ const DOCTOR_FEATURES = (agentDir: string) => [
 		expectedTools: ["subagent", "subagent_cancel"],
 	},
 	{ name: "servers", path: join(agentDir, "extensions", "servers", "index.ts") },
+	{ name: "shell-timeout", path: join(agentDir, "extensions", "shell-timeout", "index.ts") },
 	{ name: "permissions", path: join(agentDir, "extensions", "permissions", "index.ts") },
 	{ name: "ask-user", path: join(agentDir, "extensions", "ask-user", "index.ts"), expectedTools: ["ask_user"] },
 	{

@@ -17,6 +17,7 @@ const EXTENSIONS = [
 	"open",
 	"permissions",
 	"servers",
+	"shell-timeout",
 	"stream-perf",
 	"subagent",
 	"todos",

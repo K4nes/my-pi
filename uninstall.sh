@@ -29,7 +29,7 @@ settings=$agent_dir/settings.json
 manifest=$agent_dir/.my-pi-manifest.json
 state=$agent_dir/.my-pi
 
-extensions="shared ask-user footer image-paste open permissions servers stream-perf subagent todos tool-rows web workbench"
+extensions="shared ask-user footer image-paste open permissions servers shell-timeout stream-perf subagent todos tool-rows web workbench"
 
 if [ ! -d "$agent_dir" ]; then
 	echo "Pi agent folder not found: $agent_dir" >&2

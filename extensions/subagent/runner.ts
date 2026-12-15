@@ -7,6 +7,7 @@ import { clipTaskOutput } from "./artifacts.ts";
 import { type AgentName, loadConfigs, maxConcurrency, type Profile } from "./config.ts";
 import { type Invocation, resolveInvocation, resolvePermissionMode } from "./invocation.ts";
 import { loadAgents } from "./registry.ts";
+import { createIdleWatchdog, formatIdleStallError, resolveSubagentIdleMs } from "./watchdog.ts";
 
 export interface Usage {
 	input: number;
@@ -429,17 +430,24 @@ export async function runTask(
 	const child = invocation(args);
 	const controller = new AbortController();
 	let timedOut = false;
+	let stalled = false;
 	let stderr = "";
 	let buffer = "";
 	let killTimer: NodeJS.Timeout | undefined;
+	const idleMs = resolveSubagentIdleMs();
 	const timeout = setTimeout(() => {
 		timedOut = true;
 		controller.abort();
 	}, 10 * 60_000);
 	timeout.unref?.();
+	const idleWatchdog = createIdleWatchdog(idleMs, () => {
+		if (timedOut) return;
+		stalled = true;
+		controller.abort();
+	});
 
 	const abort = () => {
-		if (timedOut) return;
+		if (timedOut || stalled) return;
 		controller.abort();
 	};
 
@@ -449,6 +457,7 @@ export async function runTask(
 		if (settled) return;
 		settled = true;
 		clearTimeout(timeout);
+		idleWatchdog.stop();
 		clearTimeout(killTimer);
 		signal?.removeEventListener("abort", abort);
 		onProgress?.(result);
@@ -483,6 +492,7 @@ export async function runTask(
 	controller.signal.addEventListener("abort", kill, { once: true });
 
 	proc.stdout?.on("data", (data: Buffer) => {
+		idleWatchdog.touch();
 		const lines = data.toString().split("\n");
 		lines[0] = buffer + (lines[0] ?? "");
 		buffer = lines.pop() ?? "";
@@ -493,13 +503,18 @@ export async function runTask(
 		if (progressed) onProgress?.(snapshot("running"));
 	});
 	proc.stderr?.on("data", (data: Buffer) => {
+		idleWatchdog.touch();
 		if (stderr.length < 12_000) stderr += data.toString().slice(0, 12_000 - stderr.length);
 	});
 	proc.on("error", (error) => finish(snapshot("failed", error.message)));
 	proc.on("close", (code, terminationSignal) => {
 		if (buffer.trim()) parseEventLine(buffer, partial);
 		if (timedOut) {
-			finish(snapshot("failed", "Subagent timed out after 10 minutes.", code));
+			finish(snapshot("timeout", "Subagent timed out after 10 minutes.", code));
+			return;
+		}
+		if (stalled && idleMs !== undefined) {
+			finish(snapshot("timeout", formatIdleStallError(idleMs, partial.lastTool), code));
 			return;
 		}
 		if (controller.signal.aborted) {
