@@ -8,6 +8,16 @@ import { join } from "node:path";
 import { cacheDir, createWebCache } from "../extensions/web/cache.ts";
 import { createPinnedLookup, fetchPublic, loadDocument, resolvePublicAddress } from "../extensions/web/index.ts";
 import {
+	buildAllFailedMessage,
+	ENGINE_DEADLINE_MS,
+	formatEngineFailure,
+	runParallelSearch,
+} from "../extensions/web/index.ts";
+import * as bing from "../extensions/web/engines/bing.ts";
+import * as ddg from "../extensions/web/engines/ddg.ts";
+import * as ddglite from "../extensions/web/engines/ddglite.ts";
+import { canonicalizeUrl, fuseResults } from "../extensions/web/rank.ts";
+import {
 	decodeBytes,
 	extractHtml,
 	htmlToText,
@@ -309,4 +319,209 @@ test("web: cache dir follows PI_CODING_AGENT_DIR", () => {
 		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previous;
 	}
+});
+
+test("web rank: canonicalizeUrl strips tracking params, sorts query, and normalizes host and slashes", () => {
+	assert.equal(
+		canonicalizeUrl("HTTPS://Example.COM/docs/?utm_source=x&utm_medium=y&fbclid=abc&id=42&a=1#"),
+		"https://example.com/docs?a=1&id=42",
+	);
+	assert.equal(canonicalizeUrl("https://example.com/?gclid=1&b=2&a=1"), "https://example.com/?a=1&b=2");
+	assert.equal(canonicalizeUrl("https://example.com/"), "https://example.com/");
+	assert.equal(canonicalizeUrl("https://example.com/guide/#section"), "https://example.com/guide#section");
+});
+
+test("web rank: fuseResults rewards cross-engine agreement and keeps the best snippet", () => {
+	const fused = fuseResults(
+		[
+			{
+				engine: "ddg",
+				results: [
+					{ title: "Shared", url: "https://example.com/page?utm_source=ddg", snippet: "short" },
+					{ title: "Single DDG", url: "https://ddg.example/one", snippet: "Only ddg." },
+					{ title: "Third DDG", url: "https://ddg.example/two", snippet: "Second ddg." },
+				],
+			},
+			{
+				engine: "bing",
+				results: [
+					{
+						title: "Shared Page",
+						url: "https://example.com/page/",
+						snippet: "A much longer clean snippet from Bing.",
+					},
+				],
+			},
+		],
+		2,
+	);
+	assert.equal(fused.length, 2);
+	assert.equal(fused[0].url, "https://example.com/page");
+	assert.equal(fused[0].title, "Shared Page");
+	assert.equal(fused[0].snippet, "A much longer clean snippet from Bing.");
+	assert.deepEqual(fused[0].engines, ["ddg", "bing"]);
+	assert.equal(fused[0].score, 1 / 61 + 1 / 61);
+	assert.ok(fused[0].score > fused[1].score);
+});
+
+test("web rank: engine URL builders apply freshness, site, filetype, and lang filters", () => {
+	const query = {
+		query: "pi agent",
+		freshness: "week" as const,
+		site: "example.com",
+		filetype: ".pdf",
+		lang: "en-US",
+	};
+	const ddgUrl = new URL(ddg.buildUrl(query));
+	assert.equal(`${ddgUrl.origin}${ddgUrl.pathname}`, "https://html.duckduckgo.com/html/");
+	assert.equal(ddgUrl.searchParams.get("q"), "pi agent site:example.com filetype:pdf");
+	assert.equal(ddgUrl.searchParams.get("df"), "w");
+	assert.equal(ddgUrl.searchParams.get("kl"), "us-en");
+
+	const liteUrl = new URL(ddglite.buildUrl(query));
+	assert.equal(`${liteUrl.origin}${liteUrl.pathname}`, "https://lite.duckduckgo.com/lite/");
+	assert.equal(liteUrl.searchParams.get("q"), "pi agent site:example.com filetype:pdf");
+	assert.equal(liteUrl.searchParams.get("df"), "w");
+	assert.equal(liteUrl.searchParams.get("kl"), "us-en");
+
+	const bingUrl = new URL(bing.buildUrl(query));
+	assert.equal(`${bingUrl.origin}${bingUrl.pathname}`, "https://www.bing.com/search");
+	assert.equal(bingUrl.searchParams.get("q"), "pi agent site:example.com filetype:pdf");
+	assert.equal(bingUrl.searchParams.get("qft"), "+filterui:age-lt10080");
+	assert.equal(bingUrl.searchParams.get("setlang"), "en-us");
+
+	const freshnessValues = ["day", "week", "month", "year"] as const;
+	const variants = freshnessValues.map((freshness) => {
+		const ddgDf = new URL(ddg.buildUrl({ query: "x", freshness })).searchParams.get("df");
+		const liteDf = new URL(ddglite.buildUrl({ query: "x", freshness })).searchParams.get("df");
+		const bingQft = new URL(bing.buildUrl({ query: "x", freshness })).searchParams.get("qft");
+		return `${ddgDf}|${liteDf}|${bingQft}`;
+	});
+	assert.equal(new Set(variants).size, 4);
+});
+
+test("web engines: golden HTML self-tests pass and detect parser drift", () => {
+	for (const engine of [ddg.ddgEngine, ddglite.ddgliteEngine, bing.bingEngine]) {
+		const status = engine.selfTest();
+		assert.equal(status.ok, true, `${engine.name}: ${status.error}`);
+		assert.equal(status.engine, engine.name);
+		assert.equal(status.count, 2);
+		const drifted = engine.selfTest("<html><body><p>No results here.</p></body></html>");
+		assert.equal(drifted.ok, false);
+		assert.equal(drifted.count, 0);
+		assert.match(drifted.error ?? "", /expected 2 complete results/);
+	}
+	const bingResults = bing.parse(bing.GOLDEN_HTML, 5);
+	assert.equal(bingResults[0].url, "https://docs.example.com/reference");
+});
+
+test("web rank: runParallelSearch races all engines and fuses shared URLs", async () => {
+	let started = 0;
+	let release = () => {};
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const ddgHtml = `<a class="result__a" href="https://example.com/shared">Shared DDG</a>
+<div class="result__snippet">Short.</div>
+<a class="result__a" href="https://ddg.example/only">DDG Only</a>
+<div class="result__snippet">DDG only snippet.</div>`;
+	const liteHtml = `<a class="result-link" href="https://lite.example/only">Lite Only</a>
+<td class="result-snippet">Lite snippet.</td>`;
+	const bingHtml = `<li class="b_algo"><h2><a href="https://example.com/shared/">Shared Bing</a></h2><p>A much longer fused snippet from Bing.</p></li>
+<li class="b_algo"><h2><a href="https://bing.example/only">Bing Only</a></h2><p>Bing only snippet.</p></li>`;
+	const fetchPage = async (url: URL) => {
+		started += 1;
+		await gate;
+		if (url.hostname === "html.duckduckgo.com") return { status: 200, text: ddgHtml };
+		if (url.hostname === "lite.duckduckgo.com") return { status: 200, text: liteHtml };
+		return { status: 200, text: bingHtml };
+	};
+	const pending = runParallelSearch({ query: "shared" }, { fetchPage, maxResults: 5 });
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(started, 3, "all three engines start before any response resolves");
+	release();
+	const run = await pending;
+	assert.deepEqual(run.outcomes.map((outcome) => outcome.ok), [true, true, true]);
+	assert.equal(run.results[0].url, "https://example.com/shared");
+	assert.deepEqual(run.results[0].engines, ["ddg", "bing"]);
+	assert.ok(run.results[0].snippet.includes("longer fused snippet"));
+	assert.ok(run.results[0].score > run.results[1].score);
+});
+
+test("web rank: runParallelSearch keeps fused results when some engines fail", async () => {
+	const fetchPage = async (url: URL) => {
+		if (url.hostname === "html.duckduckgo.com") return { status: 200, text: ddg.GOLDEN_HTML };
+		if (url.hostname === "lite.duckduckgo.com") throw new Error("DNS failure");
+		return { status: 429, text: "rate limited" };
+	};
+	const run = await runParallelSearch({ query: "docs" }, { fetchPage });
+	assert.equal(run.outcomes[0].ok, true);
+	assert.equal(run.outcomes[1].ok, false);
+	assert.equal(run.outcomes[2].ok, false);
+	if (!run.outcomes[1].ok) assert.equal(run.outcomes[1].kind, "network");
+	if (!run.outcomes[2].ok) {
+		assert.equal(run.outcomes[2].kind, "http");
+		assert.equal(run.outcomes[2].status, 429);
+	}
+	assert.ok(run.results.length > 0);
+	assert.deepEqual(run.results[0].engines, ["ddg"]);
+});
+
+test("web rank: all-engine failure reports structured reasons and never No results", async () => {
+	const fetchPage = async (url: URL) => {
+		if (url.hostname === "html.duckduckgo.com") throw new Error("socket hang up");
+		if (url.hostname === "lite.duckduckgo.com") return { status: 429, text: "slow down" };
+		return { status: 200, text: "<html><body>challenge page</body></html>" };
+	};
+	const run = await runParallelSearch({ query: "rare query" }, { fetchPage });
+	assert.equal(run.results.length, 0);
+	assert.deepEqual(
+		run.outcomes.map((outcome) => (outcome.ok ? "ok" : `${outcome.engine}:${outcome.kind}`)),
+		["ddg:network", "ddglite:http", "bing:parsed-0"],
+	);
+	const message = buildAllFailedMessage("rare query", run.outcomes);
+	assert.match(message, /ddg: network \(socket hang up\)/);
+	assert.match(message, /ddglite: http 429/);
+	assert.match(message, /bing: parsed-0/);
+	assert.ok(!/No results/i.test(message));
+	const failed = run.outcomes.filter((outcome) => !outcome.ok);
+	assert.equal(formatEngineFailure(failed[2]), "parsed-0");
+});
+
+test("web rank: per-engine deadline reports timeout for hanging engines", async () => {
+	const started = performance.now();
+	const run = await runParallelSearch(
+		{ query: "hang" },
+		{
+			fetchPage: () => new Promise(() => {}),
+			engineDeadlineMs: 30,
+		},
+	);
+	const elapsed = performance.now() - started;
+	assert.equal(run.results.length, 0);
+	assert.deepEqual(
+		run.outcomes.map((outcome) => (outcome.ok ? "ok" : outcome.kind)),
+		["timeout", "timeout", "timeout"],
+	);
+	assert.ok(elapsed < 1000, `deadline took ${elapsed}ms`);
+	assert.equal(ENGINE_DEADLINE_MS, 6_000);
+});
+
+test("web rank: parent abort cancels all engines immediately", async () => {
+	const parent = new AbortController();
+	let signals = 0;
+	const fetchPage = (_url: URL, signal: AbortSignal) => {
+		signals += 1;
+		return new Promise<{ status: number; text: string }>((_resolve, reject) => {
+			signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+		});
+	};
+	const pending = runParallelSearch(
+		{ query: "cancel" },
+		{ fetchPage, signal: parent.signal, engineDeadlineMs: 60_000 },
+	);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(signals, 3);
+	parent.abort();
+	await assert.rejects(pending, /aborted/);
 });

@@ -1,9 +1,11 @@
 # my-pi
 
-Makes Pi 1.8.0 look better: a startup panel, a status footer, one-line tool
-rows, and a dark theme.
+Makes Pi 1.10.0+ look better: a startup panel, a responsive status footer,
+one-line tool rows, and a dark theme.
 
-It also adds a task list, subagents, and a few small helpers.
+It also adds an event-sourced task list, sync/async subagents with git worktree
+isolation, local server supervision, snapshot checkpoints, web fetch/search,
+and clipboard image previews.
 
 One folder per feature. Delete a folder, and only that feature goes away. The
 folder names are the ones to use when you ask for a change.
@@ -25,24 +27,24 @@ A run shows one line per tool call, then the answer:
 | Part | Folder | What it does |
 | --- | --- | --- |
 | Startup panel | `startup-panel.ts` | Loaded resources as short rows with counts in the `pi-dev` palette (`PI_STARTUP_PALETTE=neon` for neon). `ctrl+o` shows every name. |
-| Status footer | `footer/` | Two lines under the editor: speed, tasks, branch, folder, model, cost, context use, cache hit. |
-| Tool rows | `tool-rows/` | One line per tool call. Click a line to open its output. |
-| Tasks | `todos/` | A `todo` tool, a live list, and `/todos`. The list clears itself when all items are done. |
-| Subagents | `subagent/` | Built-ins plus your own agents from `~/.pi/agent/agents/*.md`, managed in `/subagents`. Blocking by default; `mode: "async"` runs delegates in-process with a dependency graph, live status, and a concurrency cap. |
-| Servers | `servers/` | `/servers` shows and stops local dev servers. |
-| Permissions | `permissions/` | `/permissions full`, `ask`, `auto`, or `strict`. |
-| Web | `web/` | `web_search` and `web_fetch`. |
-| Ask | `ask-user/` | The `ask_user` tool. |
-| Open | `open/` | `/open` and `ctrl+alt+o` open a URL or a file outside Pi. |
-| Images | `image-paste/` | `ctrl+v` pastes a clipboard image. |
-| Workbench | `workbench/` | Git checkpoints and session summaries. |
-| Shared code | `shared/` | Not an extension. Types and helpers the folders import. |
-| Streaming perf | `stream-perf/` | Incremental streaming syntax highlighting, LRU wrapped-line cache, and optional repaint throttle (pure runtime, automatic across Pi updates). |
+| Status footer | `footer/` | Priority-packed responsive 2-line footer (context gauge down to 20 cols), per-turn cost delta, 16-turn `tok/s` sparkline, tasks, permissions, branch, folder, model, cache hit. |
+| Tool rows | `tool-rows/` | One line per tool call with micro-result summaries (`+38 −4`, `7 matches`). Click to expand with head-20/tail-10 budgeting and `⋯ expand all`. |
+| Tasks | `todos/` | Event-sourced `todo` tool with immutable IDs, completed archiving, `dependsOn` blocking, a width-clamped live widget, and `/todos`. |
+| Subagents | `subagent/` | Built-ins plus `~/.pi/agent/agents/*.md`, managed in `/subagents` (including a live **Runs** view). Blocking or `mode: "async"` with `BatchRegistry` journals, failure-aware DAG (`skip`/`continue`/`fail-fast`, `retries`), `ResourceScheduler` locks, `isolation: "worktree"` parallel writers, `BudgetGovernor`, artifact outputs, `outputSchema`, and `subagent_cancel`. |
+| Servers | `servers/` | `/servers` discovers listeners via `/proc/net/tcp{,6}` + socket inodes (Linux), PowerShell/`netstat -ano` (Windows), and `lsof`/BSD `netstat` (macOS), with TOCTOU-proof kill verification, HTTP/TCP health probes, restart, and `/servers attach :port`. |
+| Permissions | `permissions/` | Lightweight opt-in guardrail: `full` (default, zero overhead), `ask`, `auto`, or `strict`, covering tool writes, common shell write targets, sensitive paths, and `PI_DEV_PERMISSION_MODE` inheritance. |
+| Web | `web/` | Pinned-IP `web_fetch` + `web_fetch_many` with linear HTML-to-Markdown extraction, charset sniffing, and disk LRU 304 cache; parallel multi-engine `web_search` (DDG HTML, DDG Lite, Bing) with RRF fusion, filters, and `/web status \| debug`. |
+| Ask | `ask-user/` | Single or multi-question `ask_user` form with clamped header height, digit-select + Enter confirm, inline `Other…`, and `pi-ask` session logging. |
+| Open | `open/` | Provenance-aware `/open`, `ctrl+alt+o`, and `open_target` supporting numeric IPv4/IPv6 `host:port`, `path:line[:col]` editor jumps, and credential-URL blocking. |
+| Images | `image-paste/` | `ctrl+v` clipboard image paste with a 1-line interactive chip tray (`ctrl+←/→`, `ctrl+x`), 5 MiB / vision guards, Windows space/UNC paths, and guaranteed Kitty cleanup. |
+| Workbench | `workbench/` | Content-addressed git snapshot checkpoints (tracked + untracked + staged/unstaged split), `/undo` + `/redo`, `/recap`, `/doctor`, `/diff`, and OSC notifications. |
+| Shared code | `shared/` | Not an extension. Shared UI (`fit()`), menus, session replay, todo reducer, shell helpers, and `sumUsage`. |
+| Streaming perf | `stream-perf/` | Theme- & grammar-aware 8-block `HighlightCache`, byte-capped `WrappedLineCache` (`PI_WRAP_CACHE_BYTES`), and `invalidate()`-aware throttling. |
 | Theme | `themes/pi-dev.json` | A dark theme with teal, violet, and amber colors. |
 
 ## Requirements
 
-- Pi 1.8.0
+- Pi 1.10.0+
 - A terminal with true color
 - `git`
 
@@ -62,10 +64,18 @@ A run shows one line per tool call, then the answer:
 
 3. Start Pi again. Run `/doctor` to check the install.
 
-Already have this folder? Run `./install.sh` inside it. The installer copies
-every feature folder, `shared/`, the startup panel, and the theme, then sets
-`theme` and `quietStartup`. It keeps your other settings. Run it again after
-`git pull` to update.
+The installer resolves symlinks, stages an atomic copy (`shared/` first), writes
+`~/.pi/agent/.my-pi-manifest.json` with SHA-256 hashes, backs up prior files,
+and refuses to clobber foreign extension folders unless `--force` is passed. It
+sets `theme: "pi-dev"` and `quietStartup: "header"` while preserving your other
+settings.
+
+Installer flags:
+
+- `./install.sh --dry-run` — preview planned actions without writing anything
+- `./install.sh --verify` — verify every manifest-listed file matches its SHA-256 hash
+- `./install.sh --force` — replace unowned folders (backing them up first)
+- `./install.sh --rollback` — restore the previous backup and `settings.json`
 
 Upgrading from the old single folder? The installer removes
 `extensions/pi-dev` for you. Old sessions still work: the task, permission, and
@@ -76,18 +86,19 @@ checkpoint entries written by that folder are still read.
 | Command | Folder | What it does |
 | --- | --- | --- |
 | `/pi-dev` | `workbench/` | Shows every command and shortcut. |
-| `/todos [list\|add\|start\|done\|update\|remove\|clear]` | `todos/` | Interactive task manager or quick task updates. |
-| `/subagents` | `subagent/` | Chooses the model (type to filter) and the effort for each subagent. |
-| `/permissions [full\|ask\|auto\|strict\|reset]` | `permissions/` | Shows or changes the command guard. |
-| `/checkpoint [label]` | `workbench/` | Saves a snapshot of tracked files. |
-| `/checkpoints [prune [keep]]` | `workbench/` | Lists snapshots or prunes older refs (default keeps 10). |
-| `/rewind [n]` | `workbench/` | Stashes your work, then applies a snapshot. |
-| `/undo` | `workbench/` | Applies the newest snapshot. |
+| `/todos [list\|add\|start\|done\|update\|remove\|clear [--yes]]` | `todos/` | Interactive task manager or quick task updates. |
+| `/subagents` | `subagent/` | Manage agent models/prompts, concurrency cap, and live async **Runs**. |
+| `/permissions [full\|ask\|auto\|strict\|reset]` | `permissions/` | Shows or changes the opt-in command/write guard. |
+| `/checkpoint [label]` | `workbench/` | Snapshots tracked, staged, and untracked changes. |
+| `/checkpoints [prune [keep] [--yes]]` | `workbench/` | Lists snapshots or prunes older refs (default keeps 10). |
+| `/rewind [--to] <id\|entry> [--force] [--with-session]` | `workbench/` | Restores a snapshot while preserving staged/unstaged split. |
+| `/undo` / `/redo` | `workbench/` | Steps backward or forward through the rewind journal. |
 | `/diff` | `workbench/` | Shows git status and a diff summary. |
-| `/recap` | `workbench/` | Summarizes this session: turns, tools, files, git. |
-| `/doctor` | `workbench/` | Checks the theme, the folders, the tools, and git. |
-| `/open [url\|path]` | `open/` | Opens a link or a file. Shortcut: `ctrl+alt+o`. |
-| `/servers [all]` | `servers/` | Shows or stops local dev servers. |
+| `/recap` | `workbench/` | Summarizes this session: turns, spend, tools, files, decisions, git. |
+| `/doctor` | `workbench/` | Checks the theme, extensions, manifest hashes, tools, providers, and git. |
+| `/open [url\|path[:line[:col]]]` | `open/` | Opens a link or jumps to a file/line. Shortcut: `ctrl+alt+o`. |
+| `/servers [all\|attach :port]` | `servers/` | Shows, probes, attaches to, restarts, or safely stops local servers. |
+| `/web [status\|debug <query>]` | `web/` | Runs search parser self-tests or inspects per-engine search timings and RRF scores. |
 
 ## Turn one feature off
 
@@ -104,8 +115,8 @@ upgrade breaks a message, remove `tool-rows/` or `stream-perf/` first.
 
 ## Docs
 
-[docs/extensions.md](docs/extensions.md) lists each folder, its commands and
-tools, how the folders share session state, and how to add a new feature folder.
+- [docs/extensions.md](docs/extensions.md) lists each folder, its commands, tools, environment variables, session state model, and how to add a new feature folder.
+- [docs/async-subagents.html](docs/async-subagents.html) explains the async subagent architecture, DAG execution, and lifecycle.
 
 ## Remove
 
@@ -113,8 +124,10 @@ tools, how the folders share session state, and how to add a new feature folder.
 ~/my-pi/uninstall.sh
 ```
 
-It deletes every folder it copied and sets `"theme"` back to `"system"` and
-`"quietStartup"` back to `false`.
+It removes only manifest-owned files and folders (leaving unrelated user
+extensions intact), cleans legacy `extensions/pi-dev`, and restores your prior
+`"theme"` and `"quietStartup"` values in `settings.json`. Pass `--force` to
+uninstall a legacy pre-manifest copy.
 
 ## License
 

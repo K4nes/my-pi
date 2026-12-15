@@ -8,9 +8,19 @@ import { pipeline } from "node:stream/promises";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { createWebCache, type WebCache } from "./cache.ts";
+import { cacheDir, createWebCache, type WebCache } from "./cache.ts";
+import { bingEngine } from "./engines/bing.ts";
+import { ddgEngine } from "./engines/ddg.ts";
+import { ddgliteEngine } from "./engines/ddglite.ts";
+import { fuseResults, type RankedResult } from "./rank.ts";
 import { decodeBytes, extractHtml, extractTitle, isPrivateIp, isSupportedContentType } from "./web-utils.ts";
-import { parseBingResults, parseSearchResults, truncateText, type SearchResult } from "./web-utils.ts";
+import {
+	truncateText,
+	type SearchEngine,
+	type SearchEngineName,
+	type SearchQuery,
+	type SearchResult,
+} from "./web-utils.ts";
 
 const USER_AGENT = "pi-dev/1.0 (local coding agent; +https://pi.dev)";
 const MAX_BODY = 3 * 1024 * 1024;
@@ -21,6 +31,9 @@ const DOCUMENT_ACCEPT =
 	"text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5";
 const SEARCH_ACCEPT = "text/html,application/xhtml+xml";
 const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+
+export const ENGINE_DEADLINE_MS = 6_000;
+const SEARCH_ENGINES: SearchEngine[] = [ddgEngine, ddgliteEngine, bingEngine];
 
 export interface ResolvedAddress {
 	address: string;
@@ -311,29 +324,178 @@ async function mapLimit<T, R>(items: T[], limit: number, run: (item: T, index: n
 	return results;
 }
 
-async function search(query: string, maxResults: number, signal: AbortSignal | undefined): Promise<SearchResult[]> {
-	const attempts = [
-		{ url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, parse: parseSearchResults },
-		{ url: `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`, parse: parseSearchResults },
-		{
-			url: `https://www.bing.com/search?q=${encodeURIComponent(query)}&count=${maxResults}`,
-			parse: parseBingResults,
-		},
-	];
-	for (const attempt of attempts) {
-		if (signal?.aborted) throw new Error("Search aborted.");
-		try {
-			const response = await fetchPublic(new URL(attempt.url), { signal, accept: SEARCH_ACCEPT });
-			if (response.status < 200 || response.status >= 300) continue;
-			const text = decodeBytes(response.body, String(response.headers["content-type"] ?? ""));
-			const results = attempt.parse(text, maxResults);
-			if (results.length > 0) return results;
-		} catch (error) {
-			if (signal?.aborted) throw error;
-			// Try the next endpoint; the caller reports a single failure.
-		}
+export type EngineFailureKind = "network" | "http" | "timeout" | "parsed-0";
+
+export interface SearchPageResponse {
+	status: number;
+	contentType?: string;
+	text: string;
+}
+
+export type FetchSearchPage = (url: URL, signal: AbortSignal) => Promise<SearchPageResponse>;
+
+export interface EngineSuccess {
+	engine: SearchEngineName;
+	ok: true;
+	results: SearchResult[];
+	durationMs: number;
+}
+
+export interface EngineFailure {
+	engine: SearchEngineName;
+	ok: false;
+	kind: EngineFailureKind;
+	status?: number;
+	error: string;
+	durationMs: number;
+}
+
+export type EngineOutcome = EngineSuccess | EngineFailure;
+
+export interface RunParallelSearchOptions {
+	fetchPage?: FetchSearchPage;
+	maxResults?: number;
+	signal?: AbortSignal;
+	engineDeadlineMs?: number;
+	engines?: SearchEngine[];
+	now?: () => number;
+}
+
+export interface ParallelSearchRun {
+	results: RankedResult[];
+	outcomes: EngineOutcome[];
+}
+
+async function defaultFetchPage(url: URL, signal: AbortSignal): Promise<SearchPageResponse> {
+	const response = await fetchPublic(url, { signal, accept: SEARCH_ACCEPT });
+	const contentType = String(response.headers["content-type"] ?? "");
+	return { status: response.status, contentType, text: decodeBytes(response.body, contentType) };
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+async function runEngine(
+	engine: SearchEngine,
+	query: SearchQuery,
+	fetchPage: FetchSearchPage,
+	parentSignal: AbortSignal | undefined,
+	deadlineMs: number,
+	maxResults: number,
+	clock: () => number,
+): Promise<EngineOutcome> {
+	const started = clock();
+	const controller = new AbortController();
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		controller.abort(new Error(`timeout after ${deadlineMs}ms`));
+	}, deadlineMs);
+	const onParentAbort = () => controller.abort(parentSignal?.reason ?? new Error("aborted"));
+	if (parentSignal) {
+		if (parentSignal.aborted) controller.abort(parentSignal.reason);
+		else parentSignal.addEventListener("abort", onParentAbort, { once: true });
 	}
-	return [];
+	const duration = () => Math.max(0, Math.round(clock() - started));
+	try {
+		const url = new URL(engine.buildUrl(query));
+		const response = await raceAbort(fetchPage(url, controller.signal), controller.signal);
+		if (response.status < 200 || response.status >= 300) {
+			return {
+				engine: engine.name,
+				ok: false,
+				kind: "http",
+				status: response.status,
+				error: `HTTP ${response.status}`,
+				durationMs: duration(),
+			};
+		}
+		const results = engine.parse(response.text, maxResults);
+		if (results.length === 0) {
+			return {
+				engine: engine.name,
+				ok: false,
+				kind: "parsed-0",
+				error: "no results parsed",
+				durationMs: duration(),
+			};
+		}
+		return { engine: engine.name, ok: true, results, durationMs: duration() };
+	} catch (error) {
+		if (parentSignal?.aborted) throw error instanceof Error ? error : new Error(String(error));
+		const message = error instanceof Error ? error.message : String(error);
+		return {
+			engine: engine.name,
+			ok: false,
+			kind: timedOut ? "timeout" : "network",
+			error: message,
+			durationMs: duration(),
+		};
+	} finally {
+		clearTimeout(timer);
+		parentSignal?.removeEventListener("abort", onParentAbort);
+	}
+}
+
+export async function runParallelSearch(
+	input: string | SearchQuery,
+	options: RunParallelSearchOptions = {},
+): Promise<ParallelSearchRun> {
+	const query: SearchQuery = typeof input === "string" ? { query: input } : input;
+	const engines = options.engines ?? SEARCH_ENGINES;
+	const fetchPage = options.fetchPage ?? defaultFetchPage;
+	const maxResults = options.maxResults ?? 5;
+	const deadlineMs = options.engineDeadlineMs ?? ENGINE_DEADLINE_MS;
+	const clock = options.now ?? (() => performance.now());
+	const settled = await Promise.allSettled(
+		engines.map((engine) => runEngine(engine, query, fetchPage, options.signal, deadlineMs, maxResults, clock)),
+	);
+	if (options.signal?.aborted) throw new Error("Search aborted.");
+	const outcomes: EngineOutcome[] = settled.map((entry, index) => {
+		if (entry.status === "fulfilled") return entry.value;
+		return {
+			engine: engines[index].name,
+			ok: false,
+			kind: "network",
+			error: entry.reason instanceof Error ? entry.reason.message : String(entry.reason),
+			durationMs: 0,
+		};
+	});
+	const runs = outcomes
+		.filter((outcome): outcome is EngineSuccess => outcome.ok)
+		.map((outcome) => ({ engine: outcome.engine, results: outcome.results }));
+	return { results: fuseResults(runs, maxResults), outcomes };
+}
+
+export function formatEngineFailure(outcome: EngineFailure): string {
+	if (outcome.kind === "http") return `http ${outcome.status ?? 0}`;
+	if (outcome.kind === "timeout") return "timeout";
+	if (outcome.kind === "parsed-0") return "parsed-0";
+	return `network (${outcome.error})`;
+}
+
+export function buildAllFailedMessage(query: string, outcomes: EngineOutcome[]): string {
+	const lines = outcomes.map((outcome) =>
+		outcome.ok
+			? `- ${outcome.engine}: ok (${outcome.results.length} results)`
+			: `- ${outcome.engine}: ${formatEngineFailure(outcome)}`,
+	);
+	return `Search failed for "${query}" on all engines:\n${lines.join("\n")}`;
 }
 
 const SECTION_PARAM = Type.Optional(
@@ -471,41 +633,118 @@ export default function web(pi: ExtensionAPI): void {
 		name: "web_search",
 		label: "Web search",
 		description:
-			"Search the public web through DuckDuckGo HTML with a Bing fallback; return titles, URLs, and snippets. Network required.",
-		promptSnippet: "Search the web and return result titles, URLs, and snippets",
+			"Search the public web in parallel through DuckDuckGo HTML, DuckDuckGo Lite, and Bing with reciprocal-rank fusion; supports freshness, site, filetype, and lang filters. Network required.",
+		promptSnippet: "Search the web and return fused result titles, URLs, and snippets",
 		promptGuidelines: [
 			"Use web_search when you need current external documentation or facts absent from the repository.",
 			"Prefer official documentation and primary sources; follow up with web_fetch on the best result.",
+			"Use site, filetype, freshness, and lang filters to narrow searches instead of post-filtering manually.",
 		],
 		parameters: Type.Object({
 			query: Type.String({ description: "Search query" }),
 			max_results: Type.Optional(
 				Type.Number({ description: "1-10 results, default 5", minimum: 1, maximum: 10 }),
 			),
+			freshness: Type.Optional(
+				Type.Union(
+					[Type.Literal("day"), Type.Literal("week"), Type.Literal("month"), Type.Literal("year")],
+					{ description: "Restrict results by age: day, week, month, or year" },
+				),
+			),
+			site: Type.Optional(Type.String({ description: "Restrict results to a domain, e.g. docs.example.com" })),
+			filetype: Type.Optional(Type.String({ description: "Restrict results to a file type, e.g. pdf" })),
+			lang: Type.Optional(Type.String({ description: "Language or locale hint, e.g. en or en-US" })),
 		}),
 		async execute(_toolCallId, params, signal) {
 			const query = params.query.trim();
 			if (!query) throw new Error("Query is empty.");
 			const maxResults = Math.round(params.max_results ?? 5);
-			const results = await search(query, maxResults, signal);
-			if (results.length === 0) {
+			const run = await runParallelSearch(
+				{
+					query,
+					freshness: params.freshness,
+					site: params.site?.trim() || undefined,
+					filetype: params.filetype?.trim() || undefined,
+					lang: params.lang?.trim() || undefined,
+				},
+				{ maxResults, signal },
+			);
+			const failed = run.outcomes.filter((outcome): outcome is EngineFailure => !outcome.ok);
+			const degraded = failed.map((outcome) => `${outcome.engine}: ${formatEngineFailure(outcome)}`);
+			if (run.results.length === 0) {
+				if (run.outcomes.every((outcome) => outcome.ok)) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `No results for "${query}". All search engines returned no matches; use web_fetch with a known URL.`,
+							},
+						],
+						details: { query, results: [], outcomes: run.outcomes },
+					};
+				}
 				return {
-					content: [
-						{
-							type: "text",
-							text: `No results for "${query}". The search endpoint may be rate-limiting; use web_fetch with a known URL.`,
-						},
-					],
-					details: { query, results: [] },
+					content: [{ type: "text", text: buildAllFailedMessage(query, run.outcomes) }],
+					isError: true,
+					details: { query, results: [], outcomes: run.outcomes, degraded },
 				};
 			}
-			const text = results
+			const text = run.results
 				.map((result, index) => `${index + 1}. ${result.title}\n   ${result.url}${result.snippet ? `\n   ${result.snippet}` : ""}`)
 				.join("\n\n");
 			return {
 				content: [{ type: "text", text: `Results for "${query}":\n\n${text}` }],
-				details: { query, results },
+				details: { query, results: run.results, outcomes: run.outcomes, degraded },
 			};
+		},
+	});
+
+	pi.registerCommand("web", {
+		description: "Web search status and debug: /web status | /web debug <query>",
+		handler: async (args, ctx) => {
+			const target = args.trim();
+			if (!target || target === "status") {
+				const tests = SEARCH_ENGINES.map((engine) => engine.selfTest());
+				const entries = cache.entries();
+				const bytes = entries.reduce((total, entry) => total + Buffer.byteLength(entry.body), 0);
+				const lines = [
+					"Web search status:",
+					...tests.map((test) =>
+						test.ok
+							? `- ${test.engine}: ok (${test.count} results)`
+							: `- ${test.engine}: drift (${test.error})`,
+					),
+					`Cache: ${entries.length} entries, ${bytes} bytes (${cacheDir()})`,
+				];
+				ctx.ui.notify(lines.join("\n"), tests.every((test) => test.ok) ? "info" : "warning");
+				return;
+			}
+			if (target === "debug" || target.startsWith("debug ")) {
+				const query = target.slice("debug".length).trim();
+				if (!query) {
+					ctx.ui.notify("Usage: /web debug <query>", "warning");
+					return;
+				}
+				const run = await runParallelSearch({ query }, { maxResults: 5 });
+				const outcomeLines = run.outcomes.map((outcome) =>
+					outcome.ok
+						? `- ${outcome.engine}: ok ${outcome.results.length} results ${outcome.durationMs}ms`
+						: `- ${outcome.engine}: ${formatEngineFailure(outcome)} ${outcome.durationMs}ms`,
+				);
+				const resultLines = run.results.map(
+					(result, index) =>
+						`${index + 1}. [${result.score.toFixed(4)}] ${result.title} (${result.engines.join("+")})\n   ${result.url}`,
+				);
+				const lines = [
+					`Web search debug for "${query}":`,
+					...outcomeLines,
+					run.results.length ? `Fused ${run.results.length} results:` : "No fused results.",
+					...resultLines,
+				];
+				ctx.ui.notify(lines.join("\n"), run.results.length ? "info" : "warning");
+				return;
+			}
+			ctx.ui.notify("Usage: /web status | /web debug <query>", "warning");
 		},
 	});
 }

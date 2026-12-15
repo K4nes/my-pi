@@ -1,7 +1,7 @@
 # Extensions
 
-my-pi is a set of Pi 1.8.0 extensions, one folder per feature. Each folder is a
-Pi extension on its own: delete its folder from `~/.pi/agent/extensions/` and
+my-pi is a set of Pi 1.10.0+ extensions, one folder per feature. Each folder is
+a Pi extension on its own: delete its folder from `~/.pi/agent/extensions/` and
 only that feature goes away.
 
 The code is local TypeScript. It uses Pi modules and Node built-ins only. It
@@ -15,8 +15,12 @@ Run the installer in the my-pi repository root:
 ./install.sh
 ```
 
-It copies every folder and the theme, removes the old single `pi-dev` folder,
-and sets the theme for you.
+It stages an atomic copy (`shared/` first), writes `.my-pi-manifest.json` with
+SHA-256 hashes, backs up prior files, removes the old single `pi-dev` folder,
+and sets `theme: "pi-dev"` and `quietStartup: "header"` in `settings.json`.
+
+Flags: `--dry-run`, `--verify`, `--force`, and `--rollback`. `uninstall.sh`
+removes only manifest-owned paths and restores prior settings.
 
 To install one feature by hand, copy its folder to
 `~/.pi/agent/extensions/<name>/` and keep `shared/` next to it, because the
@@ -26,134 +30,104 @@ folders import it.
 
 | Folder | Commands | Tools | Hooks and UI |
 | --- | --- | --- | --- |
-| `footer/` | — | — | Replaces the footer and the window title; counts model, tool, compaction, and subagent spend. |
-| `tool-rows/` | — | — | One line per tool call. Two files draw, one file patches. |
-| `stream-perf/` | — | — | Runtime incremental streaming highlight, LRU wrap cache, and optional repaint throttle. |
-| `todos/` | `/todos` | `todo` | List above the editor; todo watchdog. |
-| `subagent/` | `/subagents` | `subagent` | Runs a second Pi process; records its spend with `pi.appendUsage()`. |
-| `servers/` | `/servers` | — | Tracks dev servers on `tool_call` and `agent_settled`. |
-| `permissions/` | `/permissions` | — | Guards `tool_call`. |
-| `web/` | — | `web_search`, `web_fetch` | — |
-| `ask-user/` | — | `ask_user` | — |
-| `open/` | `/open` | — | Shortcut `ctrl+alt+o`. |
-| `image-paste/` | — | — | Replaces the editor to accept `ctrl+v` images. |
-| `workbench/` | `/checkpoint`, `/checkpoints`, `/rewind`, `/undo`, `/diff`, `/recap`, `/doctor`, `/pi-dev` | — | Git checkpoints and session helpers. |
+| `footer/` | — | — | Priority-packed responsive footer, per-turn cost delta, 16-turn `tok/s` sparkline, window title; uses shared `sumUsage`. |
+| `tool-rows/` | — | — | One line per tool call with micro-result summaries and budgeted `planDetail()` expansion. Per-patch `probePatches()` in `compact-thinking.ts`. |
+| `stream-perf/` | — | — | Theme-/grammar-aware 8-block `HighlightCache`, byte-capped `WrappedLineCache`, and `invalidate()`-aware throttling. |
+| `todos/` | `/todos` | `todo` | Width-clamped widget above the editor, event-sourced journal, `dependsOn` blocking, completed archiving, todo watchdog. |
+| `subagent/` | `/subagents` | `subagent`, `subagent_cancel` | Sync subprocesses or async in-process `AgentSession` DAGs with `BatchRegistry` journals, `ResourceScheduler`, `isolation: "worktree"`, `BudgetGovernor`, artifacts, and `outputSchema`. |
+| `servers/` | `/servers` | — | Cross-platform listener discovery (`/proc` socket inodes, Win32, macOS), TOCTOU-proof kill, HTTP/TCP health probes, attach/restart, `tool_result` PID-delta warnings. |
+| `permissions/` | `/permissions` | — | Lightweight opt-in guardrail (`full` default zero-overhead; `ask`/`auto`/`strict` gate writes and common shell write targets; seeds from `PI_DEV_PERMISSION_MODE`). |
+| `web/` | `/web` | `web_search`, `web_fetch`, `web_fetch_many` | Pinned-IP fetch + linear HTML-to-Markdown + disk LRU 304 cache; parallel 3-engine search with RRF and golden self-tests. |
+| `ask-user/` | — | `ask_user` | Clamped single/multi-question panel, digit-select + Enter confirm, inline `Other…`, `pi-ask` session logging. |
+| `open/` | `/open` | `open_target` | Provenance-aware opener with numeric IPv4/IPv6 `host:port`, `path:line[:col]` editor jumps, OSC-8 links, and shortcut `ctrl+alt+o`. |
+| `image-paste/` | — | — | Replaces the editor to paste clipboard images with an interactive 1-line chip tray (`ctrl+←/→`, `ctrl+x`), size/vision guards, and guaranteed Kitty cleanup. |
+| `workbench/` | `/checkpoint`, `/checkpoints`, `/rewind`, `/undo`, `/redo`, `/diff`, `/recap`, `/doctor`, `/pi-dev` | — | Content-addressed snapshot checkpoints, rewind journal, session recap, manifest-aware doctor, and OSC notifications. |
 | `startup-panel.ts` | — | — | One file, not a folder. |
 
-`shared/` is not an extension. It holds `session-state.ts` (types and branch
-readers), `todo-reducer.ts` (shared pure todo state machine), `ui.ts` (boxed
-scrollable panels and text helpers), `menu.ts` (`MenuPanel` and `FilterList`
-used by `subagent/`, `servers/`, `todos/`, and `permissions/`), and
-`shell-utils.ts`. Do not add `index.ts` or a `package.json` to `shared/` — Pi
-would then load it as an extension.
+`shared/` is not an extension. It holds `session-state.ts` (validated branch
+replay), `todo-reducer.ts` (event-sourced todo state machine), `ui.ts` (boxed
+scrollable panels and exact-width `fit()`), `menu.ts` (`MenuPanel` and
+`FilterList`), `shell-utils.ts` (command classification and shell write-target
+extraction), and `usage.ts` (`sumUsage`). Do not add `index.ts` or a
+`package.json` to `shared/` — Pi would then load it as an extension.
 
 ## How the folders share state
 
 They do not share memory. Each folder restores its own part of the session from
-the branch in `session_start`, and each write appends a session entry:
+the branch in `session_start` / `session_tree`, and each write appends a session
+entry:
 
 | Fact | Written by | Entry | Read by |
 | --- | --- | --- | --- |
-| Tasks | `todos/` | `pi-todos` | `todos/`, `footer/`, `workbench/` |
-| Permission mode | `permissions/` | `pi-permissions` | `permissions/`, `footer/`, `workbench/` |
-| Checkpoints | `workbench/` | `pi-checkpoint` | `workbench/` |
+| Tasks (event journal) | `todos/` | `pi-todos` | `todos/`, `footer/`, `workbench/` |
+| Permission mode | `permissions/` | `pi-permissions` | `permissions/`, `footer/`, `subagent/`, `workbench/` |
+| Checkpoints & rewind journal | `workbench/` | `pi-checkpoint`, `pi-checkpoint-journal` | `workbench/` |
+| User decisions | `ask-user/` | `pi-ask` | `workbench/` (`/recap`) |
 
-Old sessions still work: `shared/session-state.ts` also reads the `pi-dev-*`
-entry names written by the single-folder layout.
-
-The footer caches its task and permission badges by leaf id, so it re-reads only
-when the branch moved.
-
-## What it adds
-
-| Part | What it does |
-| --- | --- |
-| Footer | Two lines under the editor: speed, tasks, permission mode, branch, folder, model, cost, context use. |
-| Tool rows | One line per tool call. Click to open the output. Click again to close it. |
-| Skill rows | Shows skill use in violet. |
-| Tasks | A `todo` tool, a live list, and `/todos`. |
-| Subagents | Runs a second Pi process for one task. |
-| Small tools | `web_search`, `web_fetch`, and `ask_user`. |
-| Permissions | Optional guard for risky commands and protected paths. |
-| Git | Checkpoints, rewind, undo, and diff. |
-| Open | `/open` opens a link or a file. |
-| Images | `ctrl+v` pastes a clipboard image. |
-| Servers | `/servers` shows and stops local dev servers. |
+Old sessions still work: `shared/session-state.ts` also reads legacy `pi-dev-*`
+entries and legacy whole-list todo snapshots without duplicating nested codemode
+calls.
 
 ## Commands
 
 | Command | Folder | What it does |
 | --- | --- | --- |
 | `/pi-dev` | `workbench/` | Shows every command and shortcut. |
-| `/todos [list\|add\|start\|done\|update\|remove\|clear]` | `todos/` | Interactive task manager or quick task updates. |
-| `/subagents` | `subagent/` | Chooses the model (type to filter) and the effort for each subagent. |
-| `/permissions [full\|ask\|auto\|strict\|reset]` | `permissions/` | Changes the command guard. |
-| `/checkpoint [label]` | `workbench/` | Saves a snapshot of tracked files. |
-| `/checkpoints [prune [keep]]` | `workbench/` | Lists snapshots or prunes older refs. |
-| `/rewind [n]` | `workbench/` | Saves your current work, then applies a snapshot. |
-| `/undo` | `workbench/` | Applies the newest snapshot. |
+| `/todos [list\|add\|start\|done\|update\|remove\|clear [--yes]]` | `todos/` | Interactive task manager or quick task updates (`--yes` required headless). |
+| `/subagents` | `subagent/` | Manage agent models/prompts, concurrency cap, and live async **Runs**. |
+| `/permissions [full\|ask\|auto\|strict\|reset]` | `permissions/` | Changes the opt-in command/write guard. |
+| `/checkpoint [label]` | `workbench/` | Snapshots tracked, staged, and untracked changes. |
+| `/checkpoints [prune [keep] [--yes]]` | `workbench/` | Lists snapshots or prunes older refs (`--yes` required headless). |
+| `/rewind [--to] <id\|entry> [--force] [--with-session]` | `workbench/` | Restores a snapshot with HEAD-drift protection and exact index split. |
+| `/undo` / `/redo` | `workbench/` | Reverts or reapplies a rewind via the rewind journal. |
 | `/diff` | `workbench/` | Shows git status and a diff summary. |
-| `/recap` | `workbench/` | Shows a short summary of this session. |
-| `/doctor` | `workbench/` | Checks the install, the folders, and the tools. |
-| `/open [url\|path]` | `open/` | Opens a link or a file. Shortcut: `ctrl+alt+o`. |
-| `/servers [all]` | `servers/` | Shows or stops local dev servers. |
+| `/recap` | `workbench/` | Summarizes turns, spend (matching footer), tools, files (incl. codemode), decisions, and git. |
+| `/doctor` | `workbench/` | Checks the theme, extensions, `.my-pi-manifest.json` hashes, tools, providers, and git. |
+| `/open [url\|path[:line[:col]]]` | `open/` | Opens a link or jumps to a file/line. Shortcut: `ctrl+alt+o`. |
+| `/servers [all\|attach :port]` | `servers/` | Shows, probes, attaches to, restarts, or safely stops local servers. |
+| `/web [status\|debug <query>]` | `web/` | Runs search parser self-tests or inspects per-engine timings and RRF scores. |
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `PI_STARTUP_PALETTE=neon` | Switches `startup-panel.ts` to the neon palette. |
+| `PI_DEV_PERMISSION_MODE` | Seeds initial permission mode (`full\|ask\|auto\|strict`) when no branch entry exists (propagated to child subagents when parent is restricted). |
+| `PI_DEV_AUTO_CHECKPOINT=1` | Opt-in automatic snapshot checkpoint at `agent_start`. |
+| `PI_DEV_NOTIFY=0` | Disables long-turn terminal OSC notifications in `workbench/`. |
+| `PI_WRAP_CACHE_BYTES` | Byte cap for `stream-perf` `WrappedLineCache` (default 8 MiB). |
+| `PI_DEV_STRICT_WIDTH=1` | Dev canary warning on stderr if `fit()` ever misses exact cell width. |
 
 ## Tool rows
 
 ![Two tool rows and the status footer](tool-rows.png)
 
-Each tool call takes one line:
+Each tool call takes one line with micro-result summaries:
 
 ```text
   ▸   thinking   1.8k chars
   ▸ ✓ bash       $ npm test · 12ms
   ▸ ✗ read       src/missing.ts · 2ms
-  ▸ ✓ edit       src/app.ts · 8ms
+  ▸ ✓ edit       src/app.ts · +38 −4 · 8ms
 ```
 
-- A click on the row header opens or closes the full output under that line (clicking inside output never collapses it).
+- A click on the row header opens or closes the output under that line (long outputs budget to head 20 + `⋯ expand all` + tail 10 lines; click or scroll to expand).
 - `ctrl+o` expands or collapses every row cleanly in unison.
-- Text that answers a question stays readable when the same message calls a
-  tool. Only a thinking-only step collapses into a row.
-- A long command is cut with `…`. The row never wraps.
-- A failed tool keeps a red `✗`.
-
-Skill use has its own row, so it does not look like a file read:
-
-```text
-  ◆ skill planning · 1.4k chars · ctrl+o expand
-  ▸ ◆ skill      testing · 4ms
-```
-
-The first row comes from a `/skill-name` command. The second row means the agent
-read a `SKILL.md` file. The row shows the skill name, not the file path.
-
-`tool-rows/` has three files:
-
-| File | Role |
-| --- | --- |
-| `index.ts` | Resolver, load order, one-time notices. Public API only. |
-| `render.ts` | Row geometry, summaries, expanded detail. No Pi classes. |
-| `compact-thinking.ts` | Three prototype patches, plus `probe()` and `install()`/restore. |
-
-`compact-thinking.ts` probes every prototype method it needs at startup and
-falls back automatically with a one-time warning if a future Pi release moves or
-removes one. Delete that one file and rows keep drawing; only click-to-collapse
-goes away and Pi's own `ctrl+o` takes over. This is the first folder to remove
-if a Pi upgrade changes how a message renders.
+- `compact-thinking.ts` probes each patch (`skill`, `thinking`, `tool`) independently so one Pi internal change leaves healthy patches active, and cleans up its global slot on shutdown.
 
 ## Tasks
 
-The `todo` tool keeps a task list. Each task has an id, a phase, and a status.
+The `todo` tool maintains an append-only event journal (`pi-todos`) with immutable
+IDs:
 
-- The list shows above the editor while tasks are open.
-- `/todos` shows the full list and lets you change it.
-- The list clears itself when every task is done.
+- Completed lists move to `archived` instead of wiping history or recycling IDs.
+- Optional `dependsOn` blocks starting a task until all prerequisites are `done`.
+- The widget above the editor clamps every line to exact terminal width.
+- Headless `/todos clear` requires `--yes`.
 
 ## Subagents
 
-A subagent is a second Pi process with its own context. Use it for work that
-would fill your chat with a lot of text.
+See [async-subagents.html](async-subagents.html) for the full architecture.
 
 | Agent | Tools | Use it for |
 | --- | --- | --- |
@@ -162,80 +136,32 @@ would fill your chat with a lot of text.
 | `worker` | all tools | Changes files and runs checks. |
 | `reviewer` | read only | Reads a diff and reports defects. |
 
-- `scout`, `planner`, and `reviewer` cannot change files.
-- Up to four read-only tasks run in parallel; any batch containing a `worker`
-  runs sequentially so readers never observe half-written files.
-- Prompts are piped over `stdin` and progress streams live as tools run.
-- A subagent cannot see this chat. Give it all the paths and details it needs.
-- A planner returns the plan in its reply. Give that text to a `worker` to
-  carry it out, or ask the agent to save it as a file such as `plan.md`.
-
-By default, a subagent uses the model and the effort of the parent. Run
-`/subagents` to change the model, the effort, or an extra prompt for one agent.
-Type in the model list to filter it. `ctrl+u` clears the filter and `esc`
-cancels. The first matching model is selected, so `enter` picks it. These
-settings are stored in `~/.pi/agent/pi-dev-subagents.json`.
+- Sync (default) runs isolated `pi --mode json -p` children; `mode: "async"` runs in-process `AgentSession` DAGs tracked in `BatchRegistry` with JSONL journals under `~/.pi/agent/subagent-runs/`.
+- Same-tree writers serialize automatically on `fs:write` while readers fill the concurrency cap; set `isolation: "worktree"` (with optional `applyPatch: true`) to run writing delegates in parallel git worktrees.
+- Configure per-task `onFailure` (`skip` | `continue` | `fail-fast`), `retries` (`0..3`), `outputSchema`, and per-delegate/batch token or USD caps (`maxTokens`, `maxCostUsd`, `maxBatchTokens`, `maxBatchCostUsd`).
+- Every delegate saves its full output to `~/.pi/agent/subagent-runs/<batch>/<id>.md` and returns a fair per-task inline share.
+- Cancel live async runs via `subagent_cancel` or the **Runs** view in `/subagents`.
 
 ## Turn a folder off
 
 Remove the folder from `~/.pi/agent/extensions/`, then run `/reload` or start Pi
-again. Nothing else breaks:
-
-- Removing `footer/` restores Pi's own footer.
-- Removing `tool-rows/` restores Pi's own tool boxes.
-- Removing `tool-rows/compact-thinking.ts` keeps the rows, drops the patches.
-- Removing `stream-perf/` restores Pi's untouched Markdown streaming render loop.
-- Removing `image-paste/` restores Pi's own editor.
-- Removing `todos/` leaves the footer without task badges.
-- Removing `workbench/` removes the git commands and `/doctor`.
-
-Keep `shared/` while any other folder remains.
+again. Nothing else breaks. Keep `shared/` while any other folder remains.
 
 ## Add a feature folder
 
-1. Create `extensions/<name>/index.ts` with a default export:
-
-   ```ts
-   import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-
-   export default function name(pi: ExtensionAPI): void {
-   	pi.registerCommand("name", { description: "…", handler: async (_args, ctx) => {} });
-   }
-   ```
-
-2. Import shared code with a relative path, for example
-   `import { readSessionState } from "../shared/session-state.ts";`.
-3. Add the folder name to `extensions=...` in `install.sh` and `uninstall.sh`.
-4. Add a row to the tables in this file and in `README.md`.
-5. Install it: `./install.sh`, then `/reload`.
-
-Rules that keep the folders independent:
-
-- Do not keep session-visible state only in memory. Persist it with
-  `pi.appendEntry()` and restore it from the branch in `session_start`, or the
-  next reader (footer, `/recap`, `/doctor`) will not see it.
-- Do not rely on another folder's load order. `session_start` runs after every
-  factory returns, so each folder can restore its own slice there.
-- One `pi.events` channel is available for push-style updates, but the folders
-  here do not need it: they read from the branch.
+1. Create `extensions/<name>/index.ts` with a default export.
+2. Import shared code with a relative `.ts` path (e.g. `../shared/session-state.ts`).
+3. Add the folder name to `install.sh` and `uninstall.sh`.
+4. Update `DOCTOR_FEATURES` in `extensions/workbench/index.ts`, `README.md`, `docs/extensions.md`, and `AGENTS.md`.
+5. Run `./install.sh --verify` and `node --import ./tests/pi-loader.mjs --test tests/`.
 
 ## Verify the install
 
-Run `/doctor` inside Pi. It checks the theme, that every folder is present, that
-the tools registered, and that git answers.
-
-From a shell, list what loaded and which file registered it:
+Run `./install.sh --verify` from the repo or `/doctor` inside Pi. From a shell,
+list loaded extension commands:
 
 ```bash
 { printf '%s\n' '{"id":"c","type":"get_commands"}'; sleep 3; } \
 | pi --mode rpc --no-session \
 | jq -r 'select(.id=="c") | .data.commands[] | select(.source=="extension") | "\(.name)\t\(.sourceInfo.path)"'
 ```
-
-Expected paths: `open/index.ts`, `permissions/index.ts`, `servers/index.ts`,
-`subagent/index.ts`, `todos/index.ts`, and `workbench/index.ts` for
-`checkpoint`, `checkpoints`, `diff`, `doctor`, `pi-dev`, `recap`, `rewind`, and
-`undo`.
-
-A broken folder does not stop Pi. It fails on its own, and its commands and tools
-are the ones that disappear from `/doctor`.

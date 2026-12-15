@@ -8,18 +8,18 @@ Repository context and engineering rules for **`my-pi`** (`K4nes/my-pi`, MIT) �
 
 - **Language & packaging:** Plain TypeScript (`.ts`) loaded directly by Pi's runtime, plus `themes/pi-dev.json`. **No `package.json`, no `node_modules`, no `tsconfig.json`, no build step, no lockfile.**
 - **Allowed imports:** Node built-ins (`node:*`), `typebox`, `@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui`, `@earendil-works/pi-ai`, and relative intra-repo files **with explicit `.ts` extensions** (e.g., `../shared/ui.ts`, `./render.ts`).
-- **Target Pi version:** Docs reference Pi `1.8.0+`; local test environment runs Pi `1.10.0` on Node `v26` (native TS type-stripping). Because type-stripping runs without a typechecker, **type errors do not fail at runtime** — rely on tests and careful signature inspection.
+- **Target Pi version:** Pi `1.10.0+` on Node `v26` (native TS type-stripping). Because type-stripping runs without a typechecker, **type errors do not fail at runtime** — rely on tests and careful signature inspection.
 - **Run test suite (the only test command):**
   ```bash
-  node --import ./tests/pi-loader.mjs --test tests/
+  node --import ./tests/pi-loader.mjs --test --test-timeout=15000 tests/
   ```
-  `--import ./tests/pi-loader.mjs` is **mandatory**. It reads `$PI_INSTALL_ROOT/current-version` (default `~/.pi/agent/install/current-version`) and registers a `module.registerHooks` resolver hook so `@earendil-works/pi-*` imports resolve against the real installed Pi release. Without it, bare Pi imports fail with `ERR_MODULE_NOT_FOUND`.
+  `--import ./tests/pi-loader.mjs` is **mandatory**. It validates `$PI_INSTALL_ROOT/current-version` (default `~/.pi/agent/install/current-version`) and `$PI_INSTALL_ROOT/releases/<v>/node_modules`, and unconditionally resolves `@earendil-works/pi-*` and `typebox` against the installed Pi release. Without it, bare Pi imports fail with `ERR_MODULE_NOT_FOUND`.
 - **Install / Uninstall:**
   ```bash
-  ./install.sh    # Copies extensions/ + startup-panel.ts + themes/pi-dev.json into $PI_CODING_AGENT_DIR (~/.pi/agent)
-  ./uninstall.sh  # Removes installed files and restores settings.json if unchanged
+  ./install.sh [--dry-run|--verify|--force|--rollback]
+  ./uninstall.sh [--force]
   ```
-  Installer copies (does not symlink), cleans up legacy `extensions/pi-dev`, restores any `*.pre-stream-perf` release bundle backups, deletes deprecated `$agent_dir/patches`, and sets `theme: "pi-dev"` + `quietStartup: "header"` in `$agent_dir/settings.json` while preserving all other keys.
+  `install.sh` resolves symlinks on `$0`, validates `settings.json` before mutating, checks ownership against `$agent_dir/.my-pi-manifest.json` (refusing to clobber foreign folders unless `--force`), stages an atomic copy into `$agent_dir/.my-pi/staging.$$/` (`shared/` moved first), backs up prior files to `$agent_dir/.my-pi/backup/`, writes `.my-pi-manifest.json` with SHA-256 hashes, cleans legacy `extensions/pi-dev` / `*.pre-stream-perf` / `patches`, and sets `theme: "pi-dev"` + `quietStartup: "header"` while inheriting prior settings on upgrades. `uninstall.sh` removes only manifest-owned paths and restores prior settings.
 
 ---
 
@@ -29,22 +29,22 @@ Every feature lives in its own deletable folder under `extensions/` (plus standa
 
 | Path | Role | Registered Tools / Commands / Shortcuts | Key Hooks / Surfaces |
 |---|---|---|---|
-| `extensions/shared/` | Shared utilities (`ui.ts`, `menu.ts`, `session-state.ts`, `shell-utils.ts`, `todo-reducer.ts`) | **None — never add `index.ts` or `package.json` here** (Pi would load it as an extension) | Event bus `my-pi:state-changed` |
+| `extensions/shared/` | Shared utilities (`ui.ts`, `menu.ts`, `session-state.ts`, `shell-utils.ts`, `todo-reducer.ts`, `usage.ts`) | **None — never add `index.ts` or `package.json` here** (Pi would load it as an extension) | Event bus `my-pi:state-changed`, exact-width `fit()`, `sumUsage` |
 | `extensions/startup-panel.ts` | Hero header (logo, version, context files, grouped skills, prompts, extensions) | — | `session_start` → `ctx.ui.setHeader` (`PI_STARTUP_PALETTE=neon`) |
-| `extensions/footer/index.ts` | 2-line status bar (tok/s, permissions/todos badges, model, cost, git branch, cwd, cache %, context gauge) + window title | — | `session_start`, `session_tree`, `turn_end`, `model_select`, `thinking_level_select`, `session_shutdown` → `setFooter`, `setTitle` |
-| `extensions/tool-rows/` | Compact 1-line tool rows (`index.ts`, `render.ts`) + optional prototype patches (`compact-thinking.ts`) | — | `registerToolRenderer`, `session_start`, `session_shutdown` |
-| `extensions/ask-user/index.ts` | Single clarification prompt with 2–6 options + optional free-text `Other…` | Tool `ask_user` | `QuestionPanel` via `ctx.ui.custom({ blocked: { kind: "question" } })` |
-| `extensions/todos/index.ts` | Session todo list, live widget, and unsettled-todo watchdog | Tool `todo` (`executionMode: "sequential"`), `/todos` | Widget `pi-dev-todos`, `session_start`, `session_tree`, `session_shutdown`, `context`, `before_agent_start`, `agent_before_settle` |
-| `extensions/subagent/` | Delegate tasks sync (child `pi` subprocess) or async (in-process `AgentSession` DAG + mailbox) across 9 files | Tool `subagent`, `/subagents` | Status + widget `"subagents"`, `pi.sendMessage({ customType: "subagent-async" }, { triggerTurn: true })`, `pi.appendUsage` |
-| `extensions/permissions/index.ts` | 4-mode (`full`, `ask`, `auto`, `strict`) tool gate for `write`/`edit`/`bash`/`powershell` | `/permissions` | `session_start`, `session_tree`, `session_shutdown`, `tool_call` |
-| `extensions/servers/index.ts` | Discover listening TCP ports (`ss`→`lsof`→`netstat`), attribute to project, kill process trees | `/servers [all]` | `before_agent_start`, `tool_call`, `agent_settled` |
-| `extensions/workbench/index.ts` | Help, git stash-ref checkpoints, diff, session recap, health doctor, long-turn OSC notifications | `/pi-dev`, `/checkpoint`, `/checkpoints`, `/rewind`, `/undo`, `/diff`, `/recap`, `/doctor` | `session_start`, `session_tree`, `agent_start`, `agent_settled`, `session_shutdown` |
-| `extensions/web/` | SSRF-guarded HTTP fetch + DDG/Bing search (`index.ts`, `web-utils.ts`) | Tools `web_fetch`, `web_search` | — |
-| `extensions/open/index.ts` | Open latest URL or file from conversation in OS handler | `/open [target]`, shortcut `ctrl+alt+o` | — |
-| `extensions/image-paste/index.ts` | Replace pasted `/pi-clipboard-*` paths with `[image #N]` tokens, base64 `ImageContent`, and Kitty/inline previews | — | `session_start` (`setEditorComponent`), `session_shutdown`, `input` |
-| `extensions/stream-perf/index.ts` | In-memory monkey-patch of `AssistantMessageComponent.updateContent` & `Markdown.renderBlock` (windowed code highlight, LRU wrap cache, optional throttle) | — | `session_start`, `session_shutdown` |
+| `extensions/footer/index.ts` | Priority-packed responsive 2-line status bar (context gauge down to 20 cols, per-turn cost delta, 16-turn `tok/s` sparkline, badges, model, git branch, cwd, cache %) + window title | — | `session_start`, `session_tree`, `turn_end`, `model_select`, `thinking_level_select`, `session_shutdown` → `setFooter`, `setTitle` |
+| `extensions/tool-rows/` | Compact 1-line tool rows with micro-summaries (`index.ts`, `render.ts` `planDetail()` budgeting) + per-patch `probePatches()` (`compact-thinking.ts`) | — | `registerToolRenderer`, `session_start`, `session_shutdown` |
+| `extensions/ask-user/` | Single & multi-question clarification form (`index.ts`, `panel.ts` clamped layout + inline `Other…` + digit-select) | Tool `ask_user` | `QuestionPanel` via `ctx.ui.custom({ blocked: { kind: "question" } })`, `pi-ask` session log |
+| `extensions/todos/index.ts` | Event-sourced session todo journal (immutable IDs, archiving, `dependsOn`), width-clamped widget, and unsettled-todo watchdog | Tool `todo` (`executionMode: "sequential"`), `/todos` | Widget `pi-dev-todos`, `session_start`, `session_tree`, `session_shutdown`, `context`, `before_agent_start`, `agent_before_settle` |
+| `extensions/subagent/` | Sync subprocesses & async in-process `AgentSession` DAGs (`index`, `async`, `inprocess`, `runner`, `invocation`, `registry`, `registry-batches`, `scheduler`, `worktree`, `budget`, `artifacts`, `config`, `mailbox`, `status`, `ui`) | Tools `subagent`, `subagent_cancel`; `/subagents` (incl. live **Runs** view) | Per-batch status slots + shared widget `"subagents"`, JSONL journals, `pi.sendMessage({ customType: "subagent-async" }, { triggerTurn: true })`, `pi.appendUsage`, `session_start`, `session_shutdown` |
+| `extensions/permissions/index.ts` | Lightweight opt-in 4-mode (`full`, `ask`, `auto`, `strict`) write/shell guardrail + `PI_DEV_PERMISSION_MODE` seeding | `/permissions` | `session_start`, `session_tree`, `session_shutdown`, `tool_call` (`full` short-circuits line 1) |
+| `extensions/servers/` | Cross-platform listener discovery (`/proc/net/tcp{,6}` + socket inodes, Win32, macOS), TOCTOU-proof kill, HTTP/TCP health probes, attach/restart (`index.ts`, `listeners.ts`, `supervise.ts`) | `/servers [all\|attach :port]` | `before_agent_start`, `tool_result` (PID-delta arming), `agent_settled` |
+| `extensions/workbench/` | Help, content-addressed git snapshot checkpoints + `/undo`/`/redo` journal, diff, session recap, manifest-aware doctor, OSC notifications (`index.ts`, `checkpoints.ts`, `recap.ts`, `doctor.ts`) | `/pi-dev`, `/checkpoint`, `/checkpoints`, `/rewind`, `/undo`, `/redo`, `/diff`, `/recap`, `/doctor` | `session_start`, `session_tree`, `agent_start` (`PI_DEV_AUTO_CHECKPOINT=1`), `agent_settled`, `session_shutdown` |
+| `extensions/web/` | Pinned-IP SSRF-guarded fetch + linear HTML-to-Markdown + disk LRU 304 cache + parallel 3-engine RRF search (`index.ts`, `web-utils.ts`, `extract.ts`, `cache.ts`, `rank.ts`, `engines/{ddg,ddglite,bing}.ts`) | Tools `web_fetch`, `web_fetch_many`, `web_search`; `/web [status\|debug]` | — |
+| `extensions/open/` | Provenance-aware opener with numeric IPv4/IPv6 `host:port`, `path:line[:col]` editor jumps, OSC-8 links, and verified Windows launcher (`index.ts`, `resolver.ts`) | Tool `open_target`; `/open [target]`, shortcut `ctrl+alt+o` | — |
+| `extensions/image-paste/index.ts` | Clipboard image tokenizer (Unix, Windows spaces & UNC), `AttachmentRegistry` (5 MiB & vision guards), interactive 1-line chip tray (`ctrl+←/→`, `ctrl+x`), and guaranteed Kitty cleanup | — | `session_start` (`setEditorComponent`), `session_tree`, `session_shutdown`, `input` |
+| `extensions/stream-perf/index.ts` | In-memory monkey-patch of `AssistantMessageComponent.{updateContent,invalidate}` & `Markdown.renderBlock`: theme-/grammar-aware 8-block `HighlightCache`, byte-capped `WrappedLineCache` (`PI_WRAP_CACHE_BYTES`), dirty-flag throttle | — | `session_start`, `session_shutdown` |
 | `themes/pi-dev.json` | Dark theme (`okhsl` palette, 15 `vars`, ~65 semantic `colors`, 7-step thinking ramp) | — | Activated via `settings.json` `theme: "pi-dev"` |
-| `tests/` | `node:test` suite (8 test files + `pi-loader.mjs`, 62 tests) | — | Direct relative imports into `extensions/` |
+| `tests/` | `node:test` suite (17 test files + `pi-loader.mjs`, 334 tests) | — | Direct relative imports into `extensions/` |
 | `docs/` | `extensions.md`, `async-subagents.html`, screenshots (`startup.png`, `tool-rows.png`) | — | — |
 
 ---
@@ -53,47 +53,45 @@ Every feature lives in its own deletable folder under `extensions/` (plus standa
 
 ### Extension Independence
 - Feature folders **never import from other feature folders** — only from `../shared/*.ts`.
-- Never rely on extension load order. Extensions stay independently deletable; deleting any folder should degrade gracefully without breaking others.
+- Never rely on extension load order. Extensions stay independently deletable; deleting any folder degrades gracefully without breaking others.
 - Never add `index.ts` or `package.json` inside `extensions/shared/`.
 
 ### Session State & Cross-Extension Bus (`extensions/shared/session-state.ts`)
 - Durable state is stored on the active session branch via `pi.appendEntry(customType, data)` and reconstructed on `session_start` / `session_tree` via `readSessionState(ctx)` so `/tree` forks preserve state.
-- Persisted entry types (both current and legacy names **must** remain supported on read):
-  - Todos: `pi-todos` (legacy `pi-dev-todos`) + `todo` toolResult `details`
+- Persisted entry types (both current and legacy `pi-dev-*` names **must** remain supported on read):
+  - Todos: `pi-todos` v2 append-only `TodoEvent` journal + legacy snapshot `pi-todos`/`pi-dev-todos` adapter
   - Permissions: `pi-permissions` (legacy `pi-dev-permissions`)
-  - Checkpoints: `pi-checkpoint` (legacy `pi-dev-checkpoint`) — git refs under `refs/pi-dev/checkpoints/*` are the actual source of truth; entries are a cache.
-- **Two-pass replay** (do not collapse): Pass 1 collects `toolCallId`s from persisted `pi-todos` entries; Pass 2 replays branch entries, `todo` tool results, and nested `codemode` `todo` calls whose `call.id` wasn't already persisted.
-- Every persisted read is schema-validated with TypeBox `Value.Check`; malformed entries are silently skipped (never throw during replay).
-- **Event bus:** `pi.events.emit("my-pi:state-changed", { kind, ... })` is notification-only (e.g., triggers footer re-render). There is **no shared mutable store** across extensions.
-- **Todo reducer (`extensions/shared/todo-reducer.ts`):** Pure in-place state machine shared by the `todo` tool, `/todos`, and codemode replay. Invariants: at most one `in_progress` item at a time; auto-clears the list and resets `nextTodoId = 1` when all items become `done`.
+  - Checkpoints: `pi-checkpoint` (legacy `pi-dev-checkpoint`) + `pi-checkpoint-journal` — git refs under `refs/pi-dev/checkpoints/*` are the source of truth
+  - Ask decisions: `pi-ask` (legacy `pi-dev-ask`)
+- **Deterministic replay:** Journal events are authoritative and deduplicated by `toolCallId`; nested codemode calls at or before legacy whole-list snapshots are absorbed so legacy branches never duplicate items; every persisted read is TypeBox `Value.Check`-validated and malformed entries are skipped silently.
+- **Event bus:** `pi.events.emit("my-pi:state-changed", { kind, ... })` is notification-only. There is **no shared mutable store** across extensions.
+- **Todo reducer (`extensions/shared/todo-reducer.ts`):** Pure event-sourced state machine (`foldTodoEvents` / `applyTodoEvent`). Invariants: monotonic `nextTodoId` (never recycled), completed lists move to `archived` instead of wiping history, at most one `in_progress` item, `dependsOn` blocks starting unmet prerequisites, no-op `update` returns an error.
 
 ### TUI, Rendering & Input Conventions (`extensions/shared/ui.ts`, `menu.ts`)
-- **Key handling:** Always use `matchesKey(...)` and `isPrintable(data, char)` (from `shared/ui.ts`) — **never raw `data === "j"` checks**, which break under Kitty CSI-u / xterm `modifyOtherKeys`.
-- **Selection-safe clipping:** `padVisible` replaces `truncateToWidth`'s trailing `\x1b[0m` with `\x1b[22;23;24;29;39m` (foreground/style-only reset) so row background (`selectedBg`) is preserved. Any custom clipping must preserve this.
-- **Panel contract:** `capturesViewportInput = true`, `render(width)` (cached by width/selection/rows, clamped to `width`), `invalidate()` (clears caches on theme change), `handleInput(data)`, and `handleMouse(event)` checking `[panelLeft, panelRight)` bounds against a recorded `rows[{y, value}]` map (returning `undefined` outside the panel so Pi can scroll).
-- **Theming:** Use semantic roles (`accent`, `borderMuted`, `customMessageLabel`, `dim`, `error`, `mdHeading`, `muted`, `success`, `text`, `toolTitle`, `warning`, `selectedBg`) — do not hardcode ANSI colors in panel bodies. Raw RGB is only used in `startup-panel.ts` via `foregroundAnsi(..., theme.getColorMode())`.
-- **Non-TUI degradation:** Every interactive panel/renderer must degrade cleanly when `ctx.mode !== "tui"` or `!ctx.hasUI` (e.g., `showPanel` falls back to `ctx.ui.notify`, `ask_user` falls back to `select`/`input` or assumption text).
+- **Key handling:** Always use `matchesKey(...)` and `isPrintable(data, char)` — never raw `data === "j"` checks.
+- **Exact-width & selection-safe clipping:** Always route row clipping/padding through `fit(text, width)` (or `padVisible`/`padBetween`/`frameTitle`), which guarantees `visibleWidth(out) === width` across ASCII/CJK/emoji/ZWJ/ANSI and replaces trailing `\x1b[0m` with foreground/style-only `\x1b[22;23;24;29;39m` so `selectedBg` is preserved. `PI_DEV_STRICT_WIDTH=1` enables a stderr width canary.
+- **Panel contract:** `capturesViewportInput = true`, `render(width)` (exact width, clamped to terminal height), `invalidate()`, `handleInput(data)`, and `handleMouse(event)` checking panel bounds.
+- **Theming:** Use semantic roles (`accent`, `borderMuted`, `customMessageLabel`, `dim`, `error`, `mdHeading`, `muted`, `success`, `text`, `toolTitle`, `warning`, `selectedBg`).
+- **Non-TUI degradation:** Every interactive panel/renderer degrades cleanly when `ctx.mode !== "tui"` or `!ctx.hasUI`; destructive headless commands (`/todos clear`, `/checkpoints prune`) fail closed unless `--yes` is passed.
 
 ### Prototype Patching Contract (`tool-rows/compact-thinking.ts`, `stream-perf/index.ts`)
-Both files patch internal Pi prototypes where no public API exists (`AssistantMessageComponent`, `ToolExecutionComponent`, `SkillInvocationMessageComponent`, `Markdown`). Maintain these invariants:
-1. **`probe()` before `install()`:** Verify expected prototype methods exist before patching; bail cleanly with a one-time warning if Pi changed internals.
-2. **Idempotent global slot:** Store `{ restore }` on `globalThis` (`__piDevToolRunsPatches`, `__piDevStreamPerfPatches`) and restore prior install before re-installing.
-3. **Fail-open `try/catch`:** Patched methods must never throw into the TUI render loop — catch, notify once asynchronously (`setTimeout(..., 0)`), and delegate to the original method.
+1. **Per-patch `probe()` before `install()`:** Verify expected prototype methods before patching; `tool-rows` probes `skill`, `thinking`, and `tool` independently so one changed Pi internal leaves healthy patches active.
+2. **Idempotent global slot:** Store `{ restore }` on `globalThis` (`__piDevToolRunsPatches`, `__piDevStreamPerfPatches`), restore prior install before re-installing, and **delete** the global slot inside `restore()`.
+3. **Fail-open `try/catch`:** Patched methods and footer `render()` never throw into the TUI render loop.
 4. **Clean `session_shutdown`:** Always invoke `restore()` on shutdown.
-5. **One-way dependency in `tool-rows/`:** `render.ts` must never import Pi UI classes at runtime; deleting `compact-thinking.ts` must leave compact tool rows functional via `pi.registerToolRenderer`.
+5. **One-way dependency in `tool-rows/`:** `render.ts` never imports Pi UI classes at runtime; deleting `compact-thinking.ts` leaves compact tool rows functional via `pi.registerToolRenderer`.
 
 ### Security & Safety Invariants
-- **`permissions`:** Must **fail closed** when `!ctx.hasUI` (`confirm` returns `false`). `catastrophic` shell commands are blocked in `ask`, `auto`, and `strict` modes. `canonicalPath` walks up to the deepest existing ancestor so symlinks on not-yet-created nested paths resolve safely.
-- **`shared/shell-utils.ts`:** Joins line continuations (`\` + newline, `` ` `` + newline) **before** splitting lines so multi-line destructive commands cannot bypass rules. Checks `CATASTROPHIC_RULES` across all lines before `DANGEROUS_RULES`. Covers POSIX and PowerShell.
-- **`web` (`web_fetch`):** Validates URLs and resolves DNS with `isPrivateIp` on **every redirect hop** (`redirect: "manual"`, max 4 hops). Blocks non-http(s), embedded credentials, `localhost`/`*.local`, IPv4 private/reserved ranges, and non-global IPv6 (including `2002::/16`, Teredo, `2001:db8::/32`). Enforces 20 s timeout and 3 MiB streaming cap.
-- **`servers`:** Refuses killing `pid <= 1`, `process.pid`, or `process.ppid`. `isProjectCommand` enforces path boundary delimiters so `/app` does not match `/app-v2`.
+- **`permissions`:** `full` mode short-circuits on line 1 (zero overhead). In `ask`/`auto`/`strict`, fails closed when `!ctx.hasUI`, checks `outsideWorkspace` (`rel === ".." || rel.startsWith(".." + sep)` — allows `..notes.md`), checks `SENSITIVE_PATHS` (including `.envrc`, `.aws/`, `.kube/`, `.docker/config.json`, `*.tfvars`, `*.tfstate*`, excluding `*.pub`), and checks `extractShellWriteTargets(cmd)`. Seeds from `PI_DEV_PERMISSION_MODE` when no branch entry exists.
+- **`web` (`web_fetch` / `web_fetch_many`):** Validates URLs and resolves DNS on **every redirect hop** (`redirect: "manual"`, max 4 hops), pinning the validated IP via custom `node:http`/`node:https` `lookup` + TLS `servername` to close DNS rebinding. Single-pass linear HTML-to-Markdown tokenizer (`<50 ms` on 1.2 MB hostile pages), BOM/XML/`<meta>` charset sniffing, 20 s timeout, 3 MiB cap, atomic disk LRU 304 cache.
+- **`servers`:** Refuses killing `pid <= 1`, `process.pid`, `process.ppid`, or ownerless (`pid: null`) rows. Re-verifies `(pid, starttime, socketInode)` immediately before signalling (TOCTOU-proof). Canonicalizes `realpathSync(ctx.cwd)` for project attribution.
+- **`open`:** Blocks credential-bearing URLs and confirms tool-scraped external URLs instead of auto-opening.
 
 ### Subagent Subsystem (`extensions/subagent/`)
-- **Two execution modes:**
-  - `sync` (default): `runner.ts` spawns isolated `pi --mode json -p ...` child subprocesses (prompt piped over stdin, detached process group on POSIX for `kill(-pid)`, 10-min timeout). Concurrency uses `batchConcurrency()` = `1` if any task's agent has `writes: true`, else `min(cap, n)`.
-  - `async` (`mode: "async"`): `async.ts` (`AsyncBatch` DAG) + `inprocess.ts` (shared `ModelRuntime`, in-memory `AgentSession`, 120k est. token budget + 10-min timeout) + `mailbox.ts` (250 ms burst-coalescing `pi.sendMessage` with `triggerTurn: true`).
-- **Registry & Config (`registry.ts`, `config.ts`):** Builtins (`scout`, `planner`, `worker`, `reviewer`) + `~/.pi/agent/agents/*.md` (frontmatter parsed by hand-rolled parser; builtins win on duplicate names; `edit`/`write` requires `writes: true`). Per-agent overrides live in `~/.pi/agent/pi-dev-subagents.json` and concurrency cap (`4|8|16|32`) in `~/.pi/agent/subagent-pool.json` (atomic `.tmp` + `renameSync`, re-read live on every task — do not cache).
-- **Usage accounting:** Credit usage via `pi.appendUsage` *before* pushing to mailbox (wrapped in `try/catch`); only report uncredited usage in sync tool results. Filter model pickers to chat models via `isChatModel`.
+- **Unified invocation (`invocation.ts`):** Shared `resolveInvocation()` ensures sync (`runner.ts`) and async (`inprocess.ts`) parity for appended system prompts, `AGENTS.md` context loading, strict explicit-model validation, and `PI_DEV_PERMISSION_MODE` propagation.
+- **Lifecycle & scheduling (`registry-batches.ts`, `async.ts`, `scheduler.ts`, `worktree.ts`):** `BatchRegistry` tracks every async batch with JSONL journals under `$PI_CODING_AGENT_DIR/subagent-runs/`, flushes & cancels on `session_shutdown`, and reports interrupted runs on `session_start`. Failure-aware DAG supports `onFailure: "skip" | "continue" | "fail-fast"` and `retries: 0..3`. `ResourceScheduler` serializes same-tree `fs:write` delegates while readers fill the cap; `isolation: "worktree"` runs parallel writers in detached git worktrees with rollback-safe `--3way` patch application.
+- **Spend & artifacts (`budget.ts`, `artifacts.ts`):** `BudgetGovernor` enforces per-delegate and per-batch token/USD caps on `message_end`. Full outputs save atomically to `<runsDir>/<batch>/<id>.md` with fair per-task inline budgets and optional TypeBox `outputSchema` checks.
+- **Config (`registry.ts`, `config.ts`):** Builtins (`scout`, `planner`, `worker`, `reviewer`) + `~/.pi/agent/agents/*.md` (strict own-line frontmatter fences, case-insensitive booleans, path-verified deletion). Overrides in `~/.pi/agent/pi-dev-subagents.json` and concurrency cap (`4|8|16|32`) in `~/.pi/agent/subagent-pool.json` are re-read live on every task.
 
 ---
 
@@ -102,23 +100,19 @@ Both files patch internal Pi prototypes where no public API exists (`AssistantMe
 When adding, renaming, or removing an extension folder, update **all 5 places**:
 1. `extensions/<name>/index.ts` (extract pure logic into helper modules so tests can import them directly)
 2. `install.sh` (folder copy list)
-3. `uninstall.sh` (folder removal list)
-4. `extensions/workbench/index.ts` (`/doctor` hardcoded extension inventory and expected tools)
-5. `README.md` & `docs/extensions.md`
+3. `uninstall.sh` (legacy fallback folder list)
+4. `extensions/workbench/index.ts` (`DOCTOR_FEATURES` inventory and expected tools)
+5. `README.md`, `docs/extensions.md`, and `AGENTS.md`
 
 ### Testing Conventions
-- Framework: built-in `node:test` + `node:assert/strict` (no mock libraries, no Pi stubs, no network, no spawned child processes in unit tests).
+- Framework: built-in `node:test` + `node:assert/strict` with `--test-timeout=15000` (no mock libraries, no live network in unit tests).
 - Import internal helpers directly by relative `.ts` path.
 - Isolate filesystem tests with `mkdtempSync(join(tmpdir(), "…-"))` and sandbox `process.env.PI_CODING_AGENT_DIR` (always restored in `finally`).
-- Prefer dependency injection (clock functions, `Launch` callbacks, `setCapabilities`/`resetCapabilitiesCache`) over monkey-patching globals.
-- Keep `tests/stream-perf.test.ts`'s `probe()` assertion passing — it acts as an integration canary against the installed Pi release.
+- Prefer dependency injection over monkey-patching globals.
+- Keep `tests/stream-perf.test.ts`'s `probe()` and `tests/tool-rows.test.ts`'s `probePatches()` assertions passing as integration canaries against the installed Pi release.
 
 ---
 
-## 5. Known Landmines & Active Debt
+## 5. Remaining Caveats
 
-- **`extensions/subagent/index.ts`:** `toSpec()` is dead code; async `params.tasks` bypasses it, so tasks missing `id` can crash inside `planAsync` instead of returning a clean validation error.
-- **Async writer concurrency:** `AsyncBatch` uses `maxConcurrency()` directly rather than `batchConcurrency()`, so parallel async `worker` tasks do not auto-serialize writes.
-- **Mailbox shutdown:** `ResultMailbox.flush()` is not wired to `session_shutdown`, so settlements buffered within the 250 ms coalesce window can drop on exit.
-- **Docs/script drift:** `README.md` and `docs/extensions.md` still state Pi `1.8.0` (installed `1.10.0`); `docs/async-subagents.html` is unlinked from `README.md`; `uninstall.sh` does not clean legacy `extensions/pi-dev`.
-- **Single-process module globals:** `todos`, `permissions`, and `image-paste` keep active state in module-level variables rehydrated on `session_start`/`session_tree` (safe for single-session TUI, fragile under concurrent sessions in one process).
+- **Single-process module globals:** `todos`, `permissions`, `workbench`, and `image-paste` keep active session state in module-level variables rehydrated on `session_start`/`session_tree` (safe for single-session TUI; concurrent in-process sessions would need per-session maps).

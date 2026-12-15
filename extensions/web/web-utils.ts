@@ -67,6 +67,51 @@ export interface SearchResult {
 	snippet: string;
 }
 
+export type SearchFreshness = "day" | "week" | "month" | "year";
+export type SearchEngineName = "ddg" | "ddglite" | "bing";
+
+export interface SearchQuery {
+	query: string;
+	freshness?: SearchFreshness;
+	site?: string;
+	filetype?: string;
+	lang?: string;
+}
+
+export interface EngineSelfTest {
+	engine: SearchEngineName;
+	ok: boolean;
+	count: number;
+	error?: string;
+}
+
+export interface SearchEngine {
+	name: SearchEngineName;
+	buildUrl(query: SearchQuery): string;
+	parse(html: string, limit?: number): SearchResult[];
+	GOLDEN_HTML: string;
+	selfTest(html?: string): EngineSelfTest;
+}
+
+export function withSearchOperators(query: SearchQuery): string {
+	const parts = [query.query.trim()];
+	const site = query.site?.trim();
+	if (site) parts.push(`site:${site}`);
+	const filetype = query.filetype?.trim().replace(/^\./, "");
+	if (filetype) parts.push(`filetype:${filetype}`);
+	return parts.filter(Boolean).join(" ");
+}
+
+const DEFAULT_DDG_REGION: Record<string, string> = { en: "us", pt: "pt", zh: "cn" };
+
+export function ddgLocale(lang: string): string {
+	const normalized = lang.trim().toLowerCase().replace(/_/g, "-");
+	const [language, explicitRegion] = normalized.split("-");
+	if (!language) return "";
+	const region = explicitRegion ?? DEFAULT_DDG_REGION[language] ?? language;
+	return `${region}-${language}`;
+}
+
 function cleanSearchUrl(href: string): string {
 	try {
 		const url = new URL(href, "https://duckduckgo.com");
