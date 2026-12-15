@@ -12,3 +12,8 @@ models.json
 .env.*
 *.pem
 *.key
+
+# Never commit local research, audit notes, or scratch plans
+.research/
+research/
+*.research.md
