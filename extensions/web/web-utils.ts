@@ -1,37 +1,6 @@
-const NAMED_ENTITIES: Record<string, string> = {
-	amp: "&",
-	lt: "<",
-	gt: ">",
-	quot: '"',
-	apos: "'",
-	nbsp: " ",
-	hellip: "…",
-	mdash: "—",
-	ndash: "–",
-	rsquo: "’",
-	lsquo: "‘",
-	rdquo: "”",
-	ldquo: "“",
-	middot: "·",
-	bull: "•",
-	copy: "©",
-	reg: "®",
-	trade: "™",
-};
+import { decodeEntities, extractHtml, type ExtractSection } from "./extract.ts";
 
-export function decodeEntities(text: string): string {
-	return text.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (entity, body: string) => {
-		if (body.startsWith("#")) {
-			const hex = body[1]?.toLowerCase() === "x";
-			const code = Number.parseInt(body.slice(hex ? 2 : 1), hex ? 16 : 10);
-			const isSurrogate = code >= 0xd800 && code <= 0xdfff;
-			return Number.isFinite(code) && code > 0 && code <= 0x10ffff && !isSurrogate
-				? String.fromCodePoint(code)
-				: entity;
-		}
-		return NAMED_ENTITIES[body.toLowerCase()] ?? entity;
-	});
-}
+export { decodeEntities, extractHtml, type ExtractSection };
 
 export function isSupportedContentType(contentType: string): boolean {
 	if (!contentType) return true;
@@ -43,27 +12,48 @@ export function isSupportedContentType(contentType: string): boolean {
 }
 
 export function htmlToText(html: string): string {
-	// Preserve indentation inside <pre> blocks by swapping them out before whitespace normalization.
-	const preBlocks: string[] = [];
-	let text = html.replace(/<(script|style|noscript|svg|template)[\s\S]*?<\/\1>/gi, " ");
-	text = text.replace(/<!--[\s\S]*?-->/g, " ");
-	text = text.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_match, inner: string) => {
-		const cleaned = decodeEntities(inner.replace(/<[^>]+>/g, ""))
-			.replace(/\r\n/g, "\n")
-			.replace(/\n{3,}/g, "\n\n")
-			.trimEnd();
-		const index = preBlocks.push(cleaned) - 1;
-		return `\n\n\u0000PRE_${index}\u0000\n\n`;
-	});
-	text = text.replace(/<(?:br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/section|\/article|\/header|\/footer)[^>]*>/gi, "\n");
-	text = text.replace(/<[^>]+>/g, " ");
-	text = decodeEntities(text);
-	text = text
-		.split("\n")
-		.map((line) => line.replace(/[ \t\f\v]+/g, " ").trim())
-		.join("\n");
-	text = text.replace(/\u0000PRE_(\d+)\u0000/g, (_match, id: string) => preBlocks[Number(id)] ?? "");
-	return text.replace(/\n{3,}/g, "\n\n").trim();
+	return extractHtml(html, "main");
+}
+
+const CHARSET_SNIFF_BYTES = 2048;
+const XML_DECL_BYTES = 1024;
+const CHARSET_LABEL = /^[\w.:-]+$/;
+
+function usableCharset(label: string): string {
+	const charset = label.trim().toLowerCase();
+	if (!CHARSET_LABEL.test(charset)) return "utf-8";
+	try {
+		new TextDecoder(charset);
+		return charset;
+	} catch {
+		return "utf-8";
+	}
+}
+
+/** Byte-order mark, XML declaration, `<meta>` tag, HTTP header, then UTF-8. */
+export function sniffCharset(bytes: Uint8Array, contentType = ""): string {
+	if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return "utf-8";
+	if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return "utf-16le";
+	if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) return "utf-16be";
+
+	const head = Buffer.from(bytes.subarray(0, CHARSET_SNIFF_BYTES)).toString("latin1");
+	const declared = /<\?xml\b[^>]*\bencoding\s*=\s*["']([^"']+)/i.exec(head.slice(0, XML_DECL_BYTES));
+	if (declared?.[1]) return usableCharset(declared[1]);
+
+	const metaCharset = /<meta\b[^>]*\bcharset\s*=\s*["']?\s*([^\s"'>;]+)/i.exec(head);
+	if (metaCharset?.[1]) return usableCharset(metaCharset[1]);
+
+	const metaContent = /<meta\b[^>]*\bcontent\s*=\s*["'][^"']*charset\s*=\s*([^\s"';]+)/i.exec(head);
+	if (metaContent?.[1]) return usableCharset(metaContent[1]);
+
+	const header = /;\s*charset\s*=\s*["']?([^\s"';]+)/i.exec(contentType);
+	if (header?.[1]) return usableCharset(header[1]);
+
+	return "utf-8";
+}
+
+export function decodeBytes(bytes: Uint8Array, contentType = ""): string {
+	return new TextDecoder(sniffCharset(bytes, contentType), { fatal: false }).decode(bytes);
 }
 
 export function extractTitle(html: string): string {

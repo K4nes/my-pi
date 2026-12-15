@@ -1,22 +1,90 @@
-import { lookup } from "node:dns/promises";
+import { lookup as dnsLookup } from "node:dns/promises";
+import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { Transform, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import {
-	extractTitle,
-	htmlToText,
-	isPrivateIp,
-	isSupportedContentType,
-	parseBingResults,
-	parseSearchResults,
-	truncateText,
-	type SearchResult,
-} from "./web-utils.ts";
+import { createWebCache, type WebCache } from "./cache.ts";
+import { decodeBytes, extractHtml, extractTitle, isPrivateIp, isSupportedContentType } from "./web-utils.ts";
+import { parseBingResults, parseSearchResults, truncateText, type SearchResult } from "./web-utils.ts";
 
 const USER_AGENT = "pi-dev/1.0 (local coding agent; +https://pi.dev)";
 const MAX_BODY = 3 * 1024 * 1024;
+const MAX_REDIRECTS = 4;
+const MAX_BATCH_URLS = 10;
+const BATCH_CONCURRENCY = 4;
+const DOCUMENT_ACCEPT =
+	"text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5";
+const SEARCH_ACCEPT = "text/html,application/xhtml+xml";
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
 
-async function assertPublicUrl(url: URL): Promise<void> {
+export interface ResolvedAddress {
+	address: string;
+	family: number;
+}
+
+export type ResolveHost = (host: string) => Promise<ResolvedAddress[]>;
+
+export interface RawResponse {
+	status: number;
+	statusText: string;
+	headers: IncomingHttpHeaders;
+	body: Buffer;
+}
+
+export interface PublicResponse extends RawResponse {
+	finalUrl: URL;
+}
+
+export interface SendOptions {
+	headers: Record<string, string>;
+	signal: AbortSignal;
+}
+
+export type SendRequest = (url: URL, pin: ResolvedAddress, options: SendOptions) => Promise<RawResponse>;
+
+export interface FetchOptions {
+	signal?: AbortSignal;
+	accept?: string;
+	headers?: Record<string, string>;
+	resolve?: ResolveHost;
+	send?: SendRequest;
+}
+
+export interface LoadOptions extends FetchOptions {
+	cache?: WebCache;
+}
+
+export interface LoadedDocument {
+	status: number;
+	contentType: string;
+	text: string;
+	finalUrl: URL;
+	fromCache: boolean;
+}
+
+type DnsCallback = (error: Error | null, address?: string | ResolvedAddress[], family?: number) => void;
+
+export type PinnedLookup = (
+	hostname: string,
+	options: { all?: boolean } | DnsCallback,
+	callback?: DnsCallback,
+) => void;
+
+async function defaultResolve(host: string): Promise<ResolvedAddress[]> {
+	const addresses = await dnsLookup(host, { all: true, verbatim: true });
+	return addresses.map((entry) => ({ address: entry.address, family: entry.family }));
+}
+
+/**
+ * Resolve once and pin the address the connection must use, so a second lookup
+ * during connect cannot swap in a private address.
+ */
+export async function resolvePublicAddress(url: URL, resolve: ResolveHost = defaultResolve): Promise<ResolvedAddress> {
 	if (url.protocol !== "http:" && url.protocol !== "https:") {
 		throw new Error(`Unsupported URL scheme: ${url.protocol}`);
 	}
@@ -25,97 +93,228 @@ async function assertPublicUrl(url: URL): Promise<void> {
 	if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
 		throw new Error("Local and private hosts are blocked.");
 	}
-	if (isIP(host)) {
+	const literal = isIP(host);
+	if (literal) {
 		if (isPrivateIp(host)) throw new Error("Private and loopback addresses are blocked.");
-		return;
+		return { address: host, family: literal };
 	}
-	const addresses = await lookup(host, { all: true, verbatim: true });
+	const addresses = await resolve(host);
 	if (addresses.length === 0) throw new Error(`Could not resolve ${host}.`);
 	if (addresses.some((entry) => isPrivateIp(entry.address))) {
 		throw new Error("Host resolves to a private or loopback address.");
 	}
+	return addresses.find((entry) => entry.family === 4) ?? addresses[0];
 }
 
-async function fetchPublic(
-	url: URL,
-	signal: AbortSignal | undefined,
-	accept: string,
-): Promise<{ response: Response; finalUrl: URL }> {
-	const timeout = AbortSignal.timeout(20_000);
-	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-	let current = url;
-	for (let redirects = 0; redirects <= 4; redirects++) {
-		await assertPublicUrl(current);
-		const response = await fetch(current, {
-			redirect: "manual",
-			signal: combined,
-			headers: {
-				"user-agent": USER_AGENT,
-				accept,
-				"accept-language": "en-US,en;q=0.8",
-			},
+export function createPinnedLookup(pin: ResolvedAddress): PinnedLookup {
+	return (_hostname, options, callback) => {
+		const done = typeof options === "function" ? options : callback;
+		const wantsAll = typeof options === "object" && options !== null && options.all === true;
+		if (!done) return;
+		setImmediate(() => {
+			if (wantsAll) done(null, [{ address: pin.address, family: pin.family }]);
+			else done(null, pin.address, pin.family);
 		});
-		if (response.status >= 300 && response.status < 400) {
-			const location = response.headers.get("location");
-			await response.body?.cancel();
-			if (!location) throw new Error(`Redirect ${response.status} without a location.`);
+	};
+}
+
+function tooLarge(): Error {
+	return new Error(`Response is too large (limit ${MAX_BODY} bytes).`);
+}
+
+function decompressorFor(encoding: string) {
+	if (encoding === "gzip" || encoding === "x-gzip") return createGunzip();
+	if (encoding === "deflate") return createInflate();
+	if (encoding === "br") return createBrotliDecompress();
+	return null;
+}
+
+async function readBody(response: IncomingMessage): Promise<Buffer> {
+	const declared = Number(response.headers["content-length"] ?? 0);
+	if (declared > MAX_BODY) {
+		response.destroy();
+		throw tooLarge();
+	}
+
+	const decompressor = decompressorFor(String(response.headers["content-encoding"] ?? "").toLowerCase().trim());
+	const chunks: Buffer[] = [];
+	let received = 0;
+	let decoded = 0;
+	// Both caps matter: compressed bytes bound the download, decoded bytes bound a zip bomb.
+	const meter = new Transform({
+		transform(chunk: Buffer, _encoding, done) {
+			received += chunk.length;
+			if (received > MAX_BODY) {
+				done(tooLarge());
+				return;
+			}
+			done(null, chunk);
+		},
+	});
+	const sink = new Writable({
+		write(chunk: Buffer, _encoding, done) {
+			decoded += chunk.length;
+			if (decoded > MAX_BODY) {
+				done(tooLarge());
+				return;
+			}
+			chunks.push(chunk);
+			done();
+		},
+	});
+
+	if (decompressor) await pipeline(response, meter, decompressor, sink);
+	else await pipeline(response, meter, sink);
+	return Buffer.concat(chunks);
+}
+
+function requestHeaders(url: URL, options: FetchOptions): Record<string, string> {
+	return {
+		host: url.host,
+		"user-agent": USER_AGENT,
+		accept: options.accept ?? DOCUMENT_ACCEPT,
+		"accept-language": "en-US,en;q=0.8",
+		"accept-encoding": "gzip, deflate, br",
+		...options.headers,
+	};
+}
+
+async function defaultSend(url: URL, pin: ResolvedAddress, options: SendOptions): Promise<RawResponse> {
+	const secure = url.protocol === "https:";
+	const hostname = url.hostname.replace(/^\[|\]$/g, "");
+	const request = (secure ? httpsRequest : httpRequest)({
+		method: "GET",
+		hostname,
+		port: url.port || (secure ? 443 : 80),
+		path: `${url.pathname}${url.search}`,
+		headers: options.headers,
+		lookup: createPinnedLookup(pin),
+		servername: secure && !isIP(hostname) ? hostname : undefined,
+		signal: options.signal,
+	});
+
+	return new Promise((settle, fail) => {
+		request.on("error", fail);
+		request.on("response", (response) => {
+			const status = response.statusCode ?? 0;
+			const headers = response.headers;
+			if (status < 200 || status >= 300) {
+				response.resume();
+				settle({ status, statusText: response.statusMessage ?? "", headers, body: Buffer.alloc(0) });
+				return;
+			}
+			readBody(response).then(
+				(body) => settle({ status, statusText: response.statusMessage ?? "", headers, body }),
+				(error) => {
+					request.destroy();
+					fail(error);
+				},
+			);
+		});
+		request.end();
+	});
+}
+
+export async function fetchPublic(url: URL, options: FetchOptions = {}): Promise<PublicResponse> {
+	const timeout = AbortSignal.timeout(20_000);
+	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+	const resolve = options.resolve ?? defaultResolve;
+	const send = options.send ?? defaultSend;
+	let current = url;
+
+	for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+		const pin = await resolvePublicAddress(current, resolve);
+		const response = await send(current, pin, { headers: requestHeaders(current, options), signal });
+		const location = response.headers.location;
+		if (REDIRECT_STATUS.has(response.status) && location) {
 			current = new URL(location, current);
 			continue;
 		}
-		return { response, finalUrl: current };
+		if (response.status >= 300 && response.status < 400 && response.status !== 304) {
+			throw new Error(`Redirect ${response.status} without a location.`);
+		}
+		return { ...response, finalUrl: current };
 	}
 	throw new Error("Too many redirects.");
 }
 
-function decoderFor(contentType: string): TextDecoder {
-	const match = /;\s*charset=([^\s;]+)/i.exec(contentType);
-	const charset = match?.[1]?.replace(/^["']|["']$/g, "");
-	if (charset) {
-		try {
-			return new TextDecoder(charset, { fatal: false });
-		} catch {
-			// Unsupported label; fall back to UTF-8.
-		}
+/** Transport plus decode, with conditional revalidation against the disk cache. */
+export async function loadDocument(url: URL, options: LoadOptions = {}): Promise<LoadedDocument> {
+	const cache = options.cache;
+	const cached = cache?.get(url.href);
+	const headers: Record<string, string> = { ...options.headers };
+	if (cached?.etag) headers["if-none-match"] = cached.etag;
+	if (cached?.lastModified) headers["if-modified-since"] = cached.lastModified;
+
+	const response = await fetchPublic(url, { ...options, headers });
+	const contentType = String(response.headers["content-type"] ?? "").toLowerCase();
+	if (response.status === 304 && cached) {
+		return { status: 200, contentType: cached.contentType || contentType, text: cached.body, finalUrl: url, fromCache: true };
 	}
-	return new TextDecoder("utf-8", { fatal: false });
+	if (!isSupportedContentType(contentType)) {
+		throw new Error(`Unsupported content type: ${contentType.split(";")[0]}`);
+	}
+	const text = decodeBytes(response.body, contentType);
+	if (response.status === 200 && text && cache) {
+		cache.put({
+			url: url.href,
+			etag: String(response.headers.etag ?? ""),
+			lastModified: String(response.headers["last-modified"] ?? ""),
+			contentType,
+			body: text,
+		});
+	}
+	return { status: response.status, contentType, text, finalUrl: response.finalUrl, fromCache: false };
 }
 
-async function readBody(response: Response): Promise<{ text: string; contentType: string }> {
-	const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-	const length = Number(response.headers.get("content-length") ?? 0);
-	if (length > MAX_BODY) {
-		await response.body?.cancel();
-		throw new Error(`Response is too large (${length} bytes; limit ${MAX_BODY}).`);
+function parseUrl(value: string): URL {
+	try {
+		return new URL(value.trim());
+	} catch {
+		throw new Error(`Invalid URL: ${value}`);
 	}
-	if (!response.body) return { text: "", contentType };
+}
 
-	const reader = response.body.getReader();
-	const chunks: Uint8Array[] = [];
-	let total = 0;
-	while (true) {
-		const { done, value } = await reader.read();
-		if (done) break;
-		total += value.byteLength;
-		if (total > MAX_BODY) {
-			await reader.cancel();
-			throw new Error(`Response is too large (over ${MAX_BODY} bytes).`);
+function isMarkup(contentType: string, text: string): boolean {
+	return /html|xml/.test(contentType) || /<html[\s>]/i.test(text.slice(0, 1_000));
+}
+
+interface FetchedPage {
+	title: string;
+	body: string;
+}
+
+function renderPage(document: LoadedDocument, section: "main" | "code" | "links", maxChars: number): FetchedPage {
+	const markup = isMarkup(document.contentType, document.text);
+	if (!markup) return { title: "", body: truncateText(document.text, maxChars) };
+	const title = extractTitle(document.text);
+	const text = extractHtml(document.text, section, document.finalUrl.href);
+	return { title, body: truncateText(text || "(no readable text extracted)", maxChars) };
+}
+
+function failureMessage(document: LoadedDocument): string {
+	const body = document.text.trim();
+	return `HTTP ${document.status} from ${document.finalUrl.href}${body ? `\n\n${truncateText(body, 2_000)}` : ""}`;
+}
+
+async function mapLimit<T, R>(items: T[], limit: number, run: (item: T, index: number) => Promise<R>): Promise<R[]> {
+	const results = new Array<R>(items.length);
+	let cursor = 0;
+	const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+		while (cursor < items.length) {
+			const index = cursor;
+			cursor += 1;
+			results[index] = await run(items[index], index);
 		}
-		chunks.push(value);
-	}
-	const buffer = Buffer.concat(chunks);
-	return { text: decoderFor(contentType).decode(buffer), contentType };
+	});
+	await Promise.all(workers);
+	return results;
 }
 
 async function search(query: string, maxResults: number, signal: AbortSignal | undefined): Promise<SearchResult[]> {
 	const attempts = [
-		{
-			url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
-			parse: parseSearchResults,
-		},
-		{
-			url: `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`,
-			parse: parseSearchResults,
-		},
+		{ url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, parse: parseSearchResults },
+		{ url: `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`, parse: parseSearchResults },
 		{
 			url: `https://www.bing.com/search?q=${encodeURIComponent(query)}&count=${maxResults}`,
 			parse: parseBingResults,
@@ -124,12 +323,9 @@ async function search(query: string, maxResults: number, signal: AbortSignal | u
 	for (const attempt of attempts) {
 		if (signal?.aborted) throw new Error("Search aborted.");
 		try {
-			const { response } = await fetchPublic(new URL(attempt.url), signal, "text/html,application/xhtml+xml");
-			if (!response.ok) {
-				await response.body?.cancel();
-				continue;
-			}
-			const { text } = await readBody(response);
+			const response = await fetchPublic(new URL(attempt.url), { signal, accept: SEARCH_ACCEPT });
+			if (response.status < 200 || response.status >= 300) continue;
+			const text = decodeBytes(response.body, String(response.headers["content-type"] ?? ""));
 			const results = attempt.parse(text, maxResults);
 			if (results.length > 0) return results;
 		} catch (error) {
@@ -140,58 +336,132 @@ async function search(query: string, maxResults: number, signal: AbortSignal | u
 	return [];
 }
 
+const SECTION_PARAM = Type.Optional(
+	Type.Union([Type.Literal("main"), Type.Literal("code"), Type.Literal("links")], {
+		description: 'Extraction target: "main" readable text (default), "code" fenced code blocks, "links" deduplicated links',
+	}),
+);
+
+const MAX_CHARS_PARAM = Type.Optional(
+	Type.Number({ description: "Maximum characters to return, 1000-30000 (default 8000)", minimum: 1_000, maximum: 30_000 }),
+);
+
 export default function web(pi: ExtensionAPI): void {
+	const cache = createWebCache();
+
 	pi.registerTool({
 		name: "web_fetch",
 		label: "Web fetch",
 		description:
-			"Fetch a public HTTP(S) URL and return readable text. Blocks localhost, private networks, credentials in URLs, and responses over 3 MB.",
+			"Fetch a public HTTP(S) URL and return readable text or Markdown. Blocks localhost, private networks, credentials in URLs, and responses over 3 MB. Revalidates cached pages with ETag and Last-Modified.",
 		promptSnippet: "Fetch a public URL and convert it to readable text",
 		promptGuidelines: [
 			"Use web_fetch for documentation or a known URL; use web_search when the URL is unknown.",
 			"Do not fetch private, localhost, or authenticated URLs; the tool blocks them.",
+			'Use section: "code" to keep code blocks and section: "links" to list links only.',
 		],
 		parameters: Type.Object({
 			url: Type.String({ description: "Public http(s) URL" }),
-			max_chars: Type.Optional(
-				Type.Number({ description: "Maximum characters to return, 1000-30000 (default 8000)", minimum: 1_000, maximum: 30_000 }),
-			),
+			section: SECTION_PARAM,
+			max_chars: MAX_CHARS_PARAM,
 		}),
 		async execute(_toolCallId, params, signal) {
-			let url: URL;
-			try {
-				url = new URL(params.url.trim());
-			} catch {
-				throw new Error(`Invalid URL: ${params.url}`);
-			}
+			const url = parseUrl(params.url);
+			const section = params.section ?? "main";
 			const maxChars = Math.round(params.max_chars ?? 8_000);
-			const { response, finalUrl } = await fetchPublic(
-				url,
-				signal,
-				"text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5",
-			);
-			const headerContentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-			if (!isSupportedContentType(headerContentType)) {
-				await response.body?.cancel();
-				throw new Error(`Unsupported content type: ${headerContentType.split(";")[0]}`);
-			}
-			const { text: raw, contentType } = await readBody(response);
-			const isMarkup = /html|xml/.test(contentType) || /<html[\s>]/i.test(raw.slice(0, 1_000));
-			const title = isMarkup ? extractTitle(raw) : "";
-			const text = isMarkup ? htmlToText(raw) : raw;
-			if (!response.ok) {
-				throw new Error(`HTTP ${response.status} ${response.statusText} from ${finalUrl.href}\n\n${truncateText(text, 2_000)}`);
-			}
-			const header = `${title || finalUrl.hostname}\n${finalUrl.href}\n\n`;
-			const body = truncateText(text, maxChars);
+			const document = await loadDocument(url, { signal, cache });
+			if (document.status >= 400) throw new Error(failureMessage(document));
+			const page = renderPage(document, section, maxChars);
 			return {
-				content: [{ type: "text", text: header + body }],
+				content: [
+					{
+						type: "text",
+						text: `${page.title || document.finalUrl.hostname}\n${document.finalUrl.href}\n\n${page.body}`,
+					},
+				],
 				details: {
-					url: finalUrl.href,
-					status: response.status,
-					contentType,
-					title,
-					characters: body.length,
+					url: document.finalUrl.href,
+					status: document.status,
+					contentType: document.contentType,
+					title: page.title,
+					section,
+					characters: page.body.length,
+					cached: document.fromCache,
+				},
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "web_fetch_many",
+		label: "Web fetch many",
+		description:
+			"Fetch up to 10 public HTTP(S) URLs in parallel with the same SSRF guards and cache as web_fetch; return each page or its error.",
+		promptSnippet: "Fetch several public URLs at once and return readable text for each",
+		promptGuidelines: [
+			"Use web_fetch_many instead of repeated web_fetch calls when comparing several known URLs.",
+			"Each URL is guarded and cached like web_fetch; a failing URL does not fail the batch.",
+		],
+		parameters: Type.Object({
+			urls: Type.Array(Type.String({ description: "Public http(s) URL" }), {
+				minItems: 1,
+				maxItems: MAX_BATCH_URLS,
+			}),
+			section: SECTION_PARAM,
+			max_chars: MAX_CHARS_PARAM,
+		}),
+		async execute(_toolCallId, params, signal) {
+			const urls = params.urls.map((value) => value.trim()).filter(Boolean).slice(0, MAX_BATCH_URLS);
+			if (!urls.length) throw new Error("No URLs provided.");
+			const section = params.section ?? "main";
+			const maxChars = Math.round(params.max_chars ?? 8_000);
+
+			const results = await mapLimit(urls, BATCH_CONCURRENCY, async (raw) => {
+				try {
+					const document = await loadDocument(parseUrl(raw), { signal, cache });
+					if (document.status >= 400) return { url: raw, ok: false as const, error: failureMessage(document) };
+					const page = renderPage(document, section, maxChars);
+					return {
+						url: document.finalUrl.href,
+						ok: true as const,
+						status: document.status,
+						contentType: document.contentType,
+						title: page.title,
+						characters: page.body.length,
+						cached: document.fromCache,
+						body: page.body,
+					};
+				} catch (error) {
+					return { url: raw, ok: false as const, error: error instanceof Error ? error.message : String(error) };
+				}
+			});
+
+			const text = results
+				.map((result, index) =>
+					result.ok
+						? `${index + 1}. ${result.title || result.url}\n${result.url}\n\n${result.body}`
+						: `${index + 1}. ${result.url}\nFailed: ${result.error}`,
+				)
+				.join("\n\n");
+			const failed = results.filter((result) => !result.ok).length;
+			return {
+				content: [{ type: "text", text }],
+				details: {
+					section,
+					failed,
+					results: results.map((result) =>
+						result.ok
+							? {
+									url: result.url,
+									ok: true,
+									status: result.status,
+									contentType: result.contentType,
+									title: result.title,
+									characters: result.characters,
+									cached: result.cached,
+								}
+							: { url: result.url, ok: false, error: result.error },
+					),
 				},
 			};
 		},

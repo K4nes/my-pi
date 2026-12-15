@@ -68,28 +68,54 @@ test("tool-rows: ctrl+o and per-row click overrides compose cleanly", () => {
 	assert.equal(resolveToolExpanded("tc-1", true), true);
 });
 
+function codemodeEntry(calls: Array<{ id: string; args: string }>, toolCallId = "cm-1") {
+	return {
+		type: "message",
+		message: {
+			role: "toolResult",
+			toolCallId,
+			toolName: "codemode",
+			details: { calls: calls.map((call) => ({ ...call, name: "todo", status: "ok" })) },
+		},
+	};
+}
+
 test("session-state: replays legacy pi-dev entries and codemode nested todo calls", () => {
 	const branch = [
 		{ type: "custom", customType: "pi-dev-permissions", data: { mode: "ask" } },
-		{
-			type: "message",
-			message: {
-				role: "toolResult",
-				toolName: "codemode",
-				details: {
-					calls: [
-						{ id: "c1", name: "todo", status: "ok", args: { action: "add", text: "From codemode" } },
-						{ id: "c2", name: "todo", status: "ok", args: { action: "start", id: 1 } },
-					],
-				},
-			},
-		},
+		codemodeEntry([
+			{ id: "c1", args: JSON.stringify({ action: "add", text: "From codemode" }) },
+			{ id: "c2", args: JSON.stringify({ action: "start", id: 1 }) },
+		]),
 	];
 	const state = readSessionStateFromBranch(branch);
 	assert.equal(state.permissionMode, "ask");
-	assert.equal(state.todos.length, 1);
-	assert.equal(state.todos[0].text, "From codemode");
-	assert.equal(state.todos[0].status, "in_progress");
+	assert.deepEqual(
+		state.todos.map((todo) => [todo.id, todo.text, todo.status]),
+		[[1, "From codemode", "in_progress"]],
+	);
+	assert.equal(state.nextTodoId, 2);
+});
+
+test("session-state: a journal event covers its own codemode call once", () => {
+	const branch = [
+		{ type: "custom", customType: "pi-todos", data: { version: 2, event: { action: "add", items: [{ text: "Journaled", phase: "Tasks" }] } } },
+		{
+			type: "custom",
+			customType: "pi-todos",
+			data: {
+				version: 2,
+				event: { action: "add", items: [{ text: "From codemode", phase: "Tasks" }] },
+				toolCallId: "cm-1/1",
+			},
+		},
+		codemodeEntry([{ id: "cm-1/1", args: JSON.stringify({ action: "add", text: "From codemode" }) }]),
+	];
+	const state = readSessionStateFromBranch(branch);
+	assert.deepEqual(
+		state.todos.map((todo) => todo.text),
+		["Journaled", "From codemode"],
+	);
 });
 
 test("subagent: batchConcurrency runs up to 4 readers in parallel and serializes any writer batch", () => {

@@ -2,31 +2,55 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { promises as fs } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { MenuPanel } from "../shared/menu.ts";
-import { classifyBashCommandWithReason } from "../shared/shell-utils.ts";
-import { readSessionState, savePermissions, type PermissionMode } from "../shared/session-state.ts";
+import { classifyBashCommandWithReason, extractShellWriteTargets } from "../shared/shell-utils.ts";
+import { readSessionStateFromBranch, savePermissions, type PermissionMode } from "../shared/session-state.ts";
 import { showPanel } from "../shared/ui.ts";
 
 let permissionMode: PermissionMode = "full";
+
+/** Set to one of the four modes to seed a session that has no persisted mode entry. */
+export const PERMISSION_MODE_ENV = "PI_DEV_PERMISSION_MODE";
+
+const PERMISSION_MODES: readonly PermissionMode[] = ["full", "ask", "auto", "strict"];
 
 const ENV_PATH = /(^|\/)\.env(\.|$)/i;
 const SAFE_ENV_NAMES = /\.(?:example|sample|template)$/i;
 
 const SENSITIVE_PATHS = [
+	/(^|\/)\.envrc$/i,
 	/(^|\/)\.npmrc$/i,
 	/(^|\/)\.pypirc$/i,
 	/(^|\/)\.netrc$/i,
-	/(^|\/)id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?$/i,
+	/(^|\/)id_(?:rsa|ed25519|ecdsa|dsa)$/i,
 	/\.(?:pem|key|p12|pfx|jks)$/i,
 	/(^|\/)\.ssh(\/|$)/i,
 	/(^|\/)\.git(\/|$)/i,
+	/(^|\/)\.aws(\/|$)/i,
+	/(^|\/)\.kube(\/|$)/i,
+	/(^|\/)\.docker\/config\.json$/i,
+	/\.tfvars$/i,
+	/\.tfstate(?:\.|$)/i,
 	/(^|\/)(?:secrets?|credentials?)\.(?:json|ya?ml|toml|env)$/i,
 ];
 
-function isSensitivePath(path: string): boolean {
+export function isSensitivePath(path: string): boolean {
 	if (ENV_PATH.test(path)) return !SAFE_ENV_NAMES.test(path);
 	return SENSITIVE_PATHS.some((pattern) => pattern.test(path));
+}
+
+export function isPermissionMode(value: unknown): value is PermissionMode {
+	return typeof value === "string" && PERMISSION_MODES.includes(value as PermissionMode);
+}
+
+export function readInitialPermissionMode(
+	persisted: PermissionMode | undefined,
+	env: string | undefined,
+): PermissionMode {
+	if (persisted) return persisted;
+	const fromEnv = env?.trim();
+	return isPermissionMode(fromEnv) ? fromEnv : "full";
 }
 
 /**
@@ -50,9 +74,10 @@ async function canonicalPath(cwd: string, rawPath: string): Promise<string> {
 	}
 }
 
-function outsideWorkspace(canonicalCwd: string, canonicalTarget: string): boolean {
+export function outsideWorkspace(canonicalCwd: string, canonicalTarget: string): boolean {
 	const rel = relative(canonicalCwd, canonicalTarget);
-	return rel.startsWith("..") || isAbsolute(rel);
+	if (rel === "") return false;
+	return rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../") || isAbsolute(rel);
 }
 
 function normalizeCommand(command: string): string {
@@ -70,6 +95,58 @@ async function confirmWrite(
 		`Allow the agent to modify this path?\n\n${displayPath}\n\n${reason}`,
 		{ blockedKind: "permission" },
 	);
+}
+
+interface WriteBlock {
+	block: true;
+	reason: string;
+}
+
+/** One policy for every write surface: tool writes, edits, and shell write targets. */
+async function evaluateWrite(
+	ctx: ExtensionContext,
+	rel: string,
+	sensitive: boolean,
+	outside: boolean,
+): Promise<WriteBlock | undefined> {
+	if (sensitive) {
+		if (permissionMode === "strict" || permissionMode === "auto") {
+			return {
+				block: true,
+				reason: `Protected path "${rel}" cannot be written in ${permissionMode} mode. Use /permissions ask to confirm manually.`,
+			};
+		}
+		const allowed = await confirmWrite(ctx, rel, "This looks like a secret or version-control file.");
+		return allowed ? undefined : { block: true, reason: `User denied write to protected path "${rel}".` };
+	}
+	if (!outside) return undefined;
+	if (permissionMode === "strict") {
+		return { block: true, reason: `Path "${rel}" is outside the workspace; strict mode blocks it.` };
+	}
+	if (permissionMode !== "ask") return undefined;
+	const allowed = await confirmWrite(ctx, rel, "The path is outside the current workspace.");
+	return allowed ? undefined : { block: true, reason: `User denied write outside the workspace: "${rel}".` };
+}
+
+async function evaluateShellWrites(
+	ctx: ExtensionContext,
+	command: string,
+): Promise<WriteBlock | undefined> {
+	const targets = extractShellWriteTargets(command);
+	if (targets.length === 0) return undefined;
+	const canonicalCwd = await canonicalPath(ctx.cwd, ".");
+	for (const target of targets) {
+		const absolute = await canonicalPath(ctx.cwd, target);
+		const rel = relative(canonicalCwd, absolute) || basename(absolute);
+		const blocked = await evaluateWrite(
+			ctx,
+			rel,
+			isSensitivePath(rel) || isSensitivePath(target),
+			outsideWorkspace(canonicalCwd, absolute),
+		);
+		if (blocked) return blocked;
+	}
+	return undefined;
 }
 
 async function confirmShell(
@@ -159,7 +236,9 @@ async function permissionsPanel(
 		`  ${theme.fg("text", "strict")}  ${theme.fg("dim", MODE_DESCRIPTIONS.strict)}`,
 		"",
 		theme.fg("accent", "Protected paths (ask/auto/strict only)"),
-		theme.fg("dim", "  .env*, .npmrc, .netrc, .ssh/, .git/, private keys, secrets/credentials files"),
+		theme.fg("dim", "  .env*, .envrc, .aws/, .kube/, .docker/config.json, .npmrc, .netrc, .ssh/, .git/"),
+		theme.fg("dim", "  private keys (not *.pub), *.tfvars, *.tfstate*, secrets/credentials files"),
+		theme.fg("dim", "  Shell targets (ask/auto/strict): >, >>, tee, cp/mv destination, curl -o, sed -i"),
 		theme.fg("dim", "  Note: subagent workers run in isolated Pi processes with default full permissions."),
 		"",
 		theme.fg("accent", "Session command allowlist"),
@@ -170,16 +249,35 @@ async function permissionsPanel(
 	await showPanel(ctx, "Permissions", lines);
 }
 
+function hasPersistedPermissionMode(branch: readonly unknown[]): boolean {
+	return branch.some((entry) => {
+		if (typeof entry !== "object" || entry === null) return false;
+		const record = entry as { type?: unknown; customType?: unknown };
+		return (
+			record.type === "custom" &&
+			(record.customType === "pi-permissions" || record.customType === "pi-dev-permissions")
+		);
+	});
+}
+
+function resolvePermissionMode(ctx: ExtensionContext): PermissionMode {
+	const branch = ctx.sessionManager.getBranch();
+	const persisted = hasPersistedPermissionMode(branch)
+		? readSessionStateFromBranch(branch).permissionMode
+		: undefined;
+	return readInitialPermissionMode(persisted, process.env[PERMISSION_MODE_ENV]);
+}
+
 export default function permissions(pi: ExtensionAPI): void {
 	const allowForSession = new Set<string>();
 
 	pi.on("session_start", async (_event, ctx) => {
 		allowForSession.clear();
-		permissionMode = readSessionState(ctx).permissionMode;
+		permissionMode = resolvePermissionMode(ctx);
 	});
 
 	pi.on("session_tree", async (_event, ctx) => {
-		permissionMode = readSessionState(ctx).permissionMode;
+		permissionMode = resolvePermissionMode(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -225,30 +323,12 @@ export default function permissions(pi: ExtensionAPI): void {
 				canonicalPath(ctx.cwd, rawPath),
 			]);
 			const rel = relative(canonicalCwd, absolute) || basename(absolute);
-			const sensitive = isSensitivePath(rel) || isSensitivePath(rawPath);
-			const outside = outsideWorkspace(canonicalCwd, absolute);
-			if (!sensitive && !outside) return;
-
-			if (sensitive) {
-				if (permissionMode === "strict" || permissionMode === "auto") {
-					return {
-						block: true,
-						reason: `Protected path "${rel}" cannot be written in ${permissionMode} mode. Use /permissions ask to confirm manually.`,
-					};
-				}
-				const allowed = await confirmWrite(ctx, rel, "This looks like a secret or version-control file.");
-				if (!allowed) return { block: true, reason: `User denied write to protected path "${rel}".` };
-				return;
-			}
-
-			if (permissionMode === "strict") {
-				return { block: true, reason: `Path "${rel}" is outside the workspace; strict mode blocks it.` };
-			}
-			if (permissionMode === "ask") {
-				const allowed = await confirmWrite(ctx, rel, "The path is outside the current workspace.");
-				if (!allowed) return { block: true, reason: `User denied write outside the workspace: "${rel}".` };
-			}
-			return;
+			return evaluateWrite(
+				ctx,
+				rel,
+				isSensitivePath(rel) || isSensitivePath(rawPath),
+				outsideWorkspace(canonicalCwd, absolute),
+			);
 		}
 
 		if (!isToolCallEventType("bash", event) && !isToolCallEventType("powershell", event)) return;
@@ -260,6 +340,9 @@ export default function permissions(pi: ExtensionAPI): void {
 				reason: `pi-dev blocked a catastrophic command (${reason ?? "high risk"}). Review it manually: ${command.slice(0, 300)}`,
 			};
 		}
+
+		const writeBlock = await evaluateShellWrites(ctx, command);
+		if (writeBlock) return writeBlock;
 		if (risk !== "dangerous") return;
 		if (permissionMode === "auto") return;
 		if (permissionMode === "strict") {
