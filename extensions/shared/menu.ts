@@ -50,7 +50,7 @@ export function formatCells(cells: string[], widths: number[], contentWidth: num
 		const width = widths[index] > 0 ? widths[index] : flexWidth;
 		line += padVisible(cells[index] ?? "", width);
 	}
-	return padVisible(truncateToWidth(line, contentWidth, "…"), contentWidth);
+	return padVisible(line, contentWidth);
 }
 
 /** Unwraps bracketed paste sequences and decodes CSI-u / modifyOtherKeys text for FilterList. */
@@ -338,14 +338,15 @@ export class FilterList implements Component {
 
 	private refresh(selectFirst: boolean): void {
 		const previous = this.visible[this.selected];
-		const matched = this.query
-			? this.options.items.filter((item) => !this.pinned.has(item) && matchesQuery(item, this.query))
-			: this.options.items.filter((item) => !this.pinned.has(item));
+		const matched = this.options.items.filter(
+			(item) => !this.pinned.has(item) && (this.query === "" || matchesQuery(item, this.query)),
+		);
 		// Collapse list when filter has no matches so Enter doesn't accidentally pick a pinned row.
+		const matchedSet = new Set(matched);
 		this.visible =
 			matched.length === 0 && this.query !== ""
 				? []
-				: this.options.items.filter((item) => this.pinned.has(item) || matched.includes(item));
+				: this.options.items.filter((item) => this.pinned.has(item) || matchedSet.has(item));
 		const kept = selectFirst ? -1 : this.visible.indexOf(previous);
 		if (kept >= 0) this.selected = kept;
 		else {

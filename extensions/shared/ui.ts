@@ -17,42 +17,56 @@ export function isPrintable(data: string, char: string): boolean {
 	return data === char || decodePrintableKey(data) === char;
 }
 
-export function padVisible(text: string, width: number): string {
+/** truncateToWidth emits SGR 0, which clears row backgrounds such as selectedBg; keep only fg/style resets. */
+function selectionSafe(text: string): string {
+	return text.includes("\x1b[0m") ? text.replaceAll("\x1b[0m", "\x1b[22;23;24;29;39m") : text;
+}
+
+function clipped(text: string, width: number, ellipsis: string): string {
 	if (width <= 0) return "";
 	const current = visibleWidth(text);
 	if (current === width) return text;
-	if (current > width) {
-		// truncateToWidth emits SGR 0 (\x1b[0m), which clears row background colors such as
-		// selectedBg. Replace it with foreground/style-only resets so selection bars stay intact.
-		return truncateToWidth(text, width, "…").replaceAll("\x1b[0m", "\x1b[22;23;24;29;39m");
+	if (current < width) return text + " ".repeat(width - current);
+	let out = truncateToWidth(text, width, ellipsis, true);
+	// A wide glyph that does not fit beside the ellipsis leaves truncateToWidth a cell short.
+	if (visibleWidth(out) !== width) out = truncateToWidth(text, width, "", true);
+	out = selectionSafe(out);
+	const shortfall = width - visibleWidth(out);
+	return shortfall > 0 ? out + " ".repeat(shortfall) : out;
+}
+
+/** Clip or pad to exactly `width` visible cells, never emitting a full SGR reset. */
+export function fit(text: string, width: number, ellipsis = "…"): string {
+	const out = clipped(text, width, ellipsis);
+	if (width > 0 && process.env.PI_DEV_STRICT_WIDTH === "1" && visibleWidth(out) !== width) {
+		console.warn(`pi-dev: fit() wanted ${width} cells, got ${visibleWidth(out)}: ${JSON.stringify(text)}`);
 	}
-	return text + " ".repeat(width - current);
+	return out;
+}
+
+export function padVisible(text: string, width: number): string {
+	return fit(text, width);
 }
 
 export function frameTitle(theme: Theme, title: string, width: number): string {
-	const maxTitle = Math.max(1, width - 6);
-	const label = ` ${theme.fg("accent", theme.bold(truncateToWidth(title, maxTitle, "…")))} `;
-	const fill = Math.max(0, width - 3 - visibleWidth(label));
-	return (
-		theme.fg("borderMuted", "╭─") +
-		label +
-		theme.fg("borderMuted", `${"─".repeat(fill)}╮`)
-	);
+	if (width <= 0) return "";
+	// A label needs two corner rules, its two spaces, and at least one title cell.
+	if (width >= 7) {
+		const label = fit(` ${theme.fg("accent", theme.bold(title))} `, width - 4);
+		return fit(theme.fg("borderMuted", "╭─") + label + theme.fg("borderMuted", "─╮"), width);
+	}
+	return fit(theme.fg("borderMuted", `╭${"─".repeat(Math.max(0, width - 2))}╮`), width);
 }
 
 export function padBetween(left: string, right: string, width: number): string {
 	if (width <= 0) return "";
 	const rightWidth = visibleWidth(right);
-	if (rightWidth >= width) return truncateToWidth(right, width, "…");
-	const leftWidth = visibleWidth(left);
-	const gap = width - leftWidth - rightWidth;
-	if (gap <= 0) {
-		const room = Math.max(0, width - rightWidth - 1);
-		const clippedLeft = room > 0 ? truncateToWidth(left, room, "…") : "";
-		const pad = Math.max(0, width - visibleWidth(clippedLeft) - rightWidth);
-		return clippedLeft + " ".repeat(pad) + right;
-	}
-	return left + " ".repeat(gap) + right;
+	if (rightWidth >= width) return fit(right, width);
+	const gap = width - visibleWidth(left) - rightWidth;
+	if (gap >= 0) return left + " ".repeat(gap) + right;
+	// Right side wins the last cell; the separator keeps one space so the two labels never touch.
+	const room = Math.max(0, width - rightWidth - 1);
+	return fit(left, room) + " ".repeat(width - room - rightWidth) + right;
 }
 
 /** A boxed, centered, scrollable read-only panel with keyboard and mouse-wheel support. */
