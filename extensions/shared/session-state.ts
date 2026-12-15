@@ -44,14 +44,26 @@ export interface CheckpointJournal {
 	redo: Checkpoint[];
 }
 
+export interface AskDecision {
+	question: string;
+	answer?: string;
+}
+
 export interface SessionState extends TodoState {
 	permissionMode: PermissionMode;
 	checkpoints: Checkpoint[];
 	journal: CheckpointJournal;
+	decisions: AskDecision[];
 }
 
 export function emptySessionState(): SessionState {
-	return { ...emptyTodoState(), permissionMode: "full", checkpoints: [], journal: { undo: [], redo: [] } };
+	return {
+		...emptyTodoState(),
+		permissionMode: "full",
+		checkpoints: [],
+		journal: { undo: [], redo: [] },
+		decisions: [],
+	};
 }
 
 const TodoItemSchema = Type.Object({
@@ -121,6 +133,11 @@ const CheckpointJournalSchema = Type.Object({
 	redo: Type.Array(CheckpointSchema),
 });
 
+const AskDecisionSchema = Type.Object({
+	question: Type.String(),
+	answer: Type.Optional(Type.String()),
+});
+
 export interface TodoEventEntry {
 	version: 2;
 	event: TodoEvent;
@@ -133,6 +150,7 @@ const ENTRY_NAMES = {
 	permissions: ["pi-permissions", "pi-dev-permissions"],
 	checkpoint: ["pi-checkpoint", "pi-dev-checkpoint"],
 	checkpointJournal: ["pi-checkpoint-journal"],
+	ask: ["pi-ask", "pi-dev-ask"],
 } as const satisfies Record<string, readonly string[]>;
 
 function isEntry(type: string, kind: keyof typeof ENTRY_NAMES): boolean {
@@ -196,6 +214,13 @@ export function readSessionStateFromBranch(branch: readonly unknown[]): SessionS
 			} else if (isEntry(customType, "todos")) {
 				if (Value.Check(TodoEventEntrySchema, data)) applyTodoEvent(state, data.event);
 				else if (Value.Check(TodoSnapshotSchema, data)) applyLegacySnapshot(state, snapshotOf(data));
+			} else if (isEntry(customType, "ask")) {
+				if (Value.Check(AskDecisionSchema, data)) {
+					state.decisions.push({
+						question: data.question,
+						...(data.answer !== undefined ? { answer: data.answer } : {}),
+					});
+				}
 			}
 			continue;
 		}
@@ -247,4 +272,13 @@ export function saveCheckpoint(pi: ExtensionAPI, checkpoint: Checkpoint): void {
 export function saveCheckpointJournal(pi: ExtensionAPI, journal: CheckpointJournal): void {
 	pi.appendEntry("pi-checkpoint-journal", { version: 1, undo: journal.undo, redo: journal.redo });
 	pi.events.emit(STATE_CHANGED_EVENT, { kind: "checkpoint-journal", undo: journal.undo.length, redo: journal.redo.length });
+}
+
+export function saveAskDecision(pi: ExtensionAPI, decision: AskDecision): void {
+	const entry: AskDecision = {
+		question: decision.question,
+		...(decision.answer !== undefined ? { answer: decision.answer } : {}),
+	};
+	pi.appendEntry?.("pi-ask", entry);
+	pi.events?.emit?.(STATE_CHANGED_EVENT, { kind: "ask", question: decision.question });
 }

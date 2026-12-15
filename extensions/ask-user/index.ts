@@ -1,19 +1,34 @@
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import {
-	matchesKey,
-	stripTerminalSequences,
-	type Component,
-	type TUI,
-	type TuiMouseEvent,
-	wrapTextWithAnsi,
-} from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { frameTitle, isPrintable, padVisible } from "../shared/ui.ts";
+import { saveAskDecision } from "../shared/session-state.ts";
+import {
+	QuestionPanel,
+	buildQuestion,
+	optionView,
+	type PanelAnswer,
+	type PanelQuestion,
+	type PanelResult,
+} from "./panel.ts";
 
-const NUMBER_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const QuestionParams = Type.Object({
+	id: Type.Optional(Type.String({ description: "Optional stable identifier for the answer" })),
+	question: Type.String({ description: "A single, concrete question for the user" }),
+	options: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "Two to six short choices; omit for a free-text answer",
+			maxItems: 6,
+		}),
+	),
+	allowOther: Type.Optional(
+		Type.Boolean({ description: "Append an Other… free-text choice when options are provided", default: true }),
+	),
+	allow_other: Type.Optional(
+		Type.Boolean({ description: "Append an Other… free-text choice when options are provided", default: true }),
+	),
+});
 
 const AskParams = Type.Object({
-	question: Type.String({ description: "A single, concrete question for the user" }),
+	question: Type.Optional(Type.String({ description: "A single, concrete question for the user" })),
 	options: Type.Optional(
 		Type.Array(Type.String(), {
 			description: "Two to six short choices; omit for a free-text answer",
@@ -23,223 +38,111 @@ const AskParams = Type.Object({
 	allow_other: Type.Optional(
 		Type.Boolean({ description: "Append an Other… free-text choice when options are provided", default: true }),
 	),
+	questions: Type.Optional(
+		Type.Array(QuestionParams, {
+			description: "Multiple questions presented as a stepped form",
+			minItems: 1,
+			maxItems: 12,
+		}),
+	),
 });
 
-const PANEL_MAX_WIDTH = 100;
-const OTHER = "Other…";
-
-interface OptionView {
-	label: string;
-	description: string;
-	isOther: boolean;
+interface QuestionParamsShape {
+	id?: string;
+	question?: string;
+	options?: string[];
+	allowOther?: boolean;
+	allow_other?: boolean;
 }
 
-/** An option's first line is the choice; the remaining lines describe it. */
-function optionView(raw: string, isOther = false): OptionView {
-	const lines = stripTerminalSequences(raw).split(/\r?\n/);
-	const label = (lines.shift() ?? "").trim();
-	const description = lines
-		.map((line) => line.trim())
-		.filter((line) => line.length > 0)
-		.join(" ");
-	return { label, description, isOther };
+interface AskParamsShape {
+	question?: string;
+	options?: string[];
+	allow_other?: boolean;
+	questions?: QuestionParamsShape[];
 }
 
-function wrapPlain(text: string, width: number): string[] {
-	const wrapped = wrapTextWithAnsi(stripTerminalSequences(text), Math.max(1, width));
-	return wrapped.map((line) => line.replace(/\s+$/, ""));
+interface NormalizedQuestion {
+	id?: string;
+	question: string;
+	options: string[];
+	allowOther: boolean;
 }
 
-class QuestionPanel implements Component {
-	readonly capturesViewportInput = true;
-	private selected = 0;
-	private cacheWidth: number | undefined;
-	private cacheSelected: number | undefined;
-	private cacheRows: number | undefined;
-	private cacheLines: readonly string[] | undefined;
-	private rows: Array<{ y: number; index: number }> = [];
-	private panelLeft = 0;
-	private panelRight = 0;
-	private readonly options: OptionView[];
-	private readonly tui: TUI;
-	private readonly theme: Theme;
-	private readonly question: string;
-	private readonly done: (value: OptionView | undefined) => void;
-
-	constructor(
-		tui: TUI,
-		theme: Theme,
-		question: string,
-		options: OptionView[],
-		done: (value: OptionView | undefined) => void,
-	) {
-		this.tui = tui;
-		this.theme = theme;
-		this.question = question;
-		this.options = options;
-		this.done = done;
-	}
-
-	invalidate(): void {
-		this.cacheWidth = undefined;
-		this.cacheSelected = undefined;
-		this.cacheRows = undefined;
-		this.cacheLines = undefined;
-	}
-
-	render(width: number): readonly string[] {
-		const panelWidth = Math.max(4, Math.min(width, PANEL_MAX_WIDTH));
-		const terminalRows = this.tui.terminal?.rows ?? 28;
-		if (
-			this.cacheLines &&
-			this.cacheWidth === width &&
-			this.cacheSelected === this.selected &&
-			this.cacheRows === terminalRows
-		) {
-			return this.cacheLines;
-		}
-
-		const { theme } = this;
-		const innerWidth = Math.max(1, panelWidth - 2);
-		const contentWidth = Math.max(1, innerWidth - 2);
-		const side = theme.fg("borderMuted", "│");
-		const row = (text: string, selected = false) => {
-			const padded = padVisible(text, innerWidth);
-			return side + (selected ? theme.bg("selectedBg", padded) : padded) + side;
-		};
-		const blank = () => row("");
-		const rule = () => row(theme.fg("borderMuted", "─".repeat(innerWidth)));
-		const hang = "      ";
-
-		const headerLines: string[] = [frameTitle(theme, "Question", panelWidth), blank()];
-		for (const line of wrapPlain(this.question, Math.max(1, contentWidth - 2))) {
-			headerLines.push(row(`  ${theme.fg("accent", theme.bold(line))}`));
-		}
-		headerLines.push(rule());
-
-		// Render each option block first so we can scroll cleanly on short terminals.
-		const blocks: Array<{ index: number; lines: string[] }> = this.options.map((option, index) => {
-			const selected = index === this.selected;
-			const marker = selected ? theme.fg("accent", "▸") : " ";
-			const num = theme.fg("dim", `${index + 1}.`);
-			const optionLines: string[] = [];
-			const labelLines = wrapPlain(option.label || OTHER, Math.max(1, contentWidth - hang.length));
-			labelLines.forEach((line, lineIndex) => {
-				const prefix = lineIndex === 0 ? `  ${marker} ${num} ` : hang;
-				const text = selected ? theme.fg("accent", line) : theme.fg("text", line);
-				optionLines.push(row(prefix + text, selected));
-			});
-			if (option.description) {
-				for (const line of wrapPlain(option.description, Math.max(1, contentWidth - hang.length))) {
-					optionLines.push(row(hang + theme.fg("muted", line), selected));
-				}
-			}
-			return { index, lines: optionLines };
-		});
-
-		const maxBodyRows = Math.max(6, terminalRows - headerLines.length - 5);
-		const allBodyRows: Array<{ line: string; index?: number }> = [];
-		let selectedRowStart = 0;
-		let selectedRowEnd = 0;
-		blocks.forEach((block, idx) => {
-			if (idx > 0) allBodyRows.push({ line: blank() });
-			if (block.index === this.selected) selectedRowStart = allBodyRows.length;
-			for (const line of block.lines) allBodyRows.push({ line, index: block.index });
-			if (block.index === this.selected) selectedRowEnd = allBodyRows.length;
-		});
-
-		let startRow = 0;
-		if (allBodyRows.length > maxBodyRows) {
-			if (selectedRowEnd > maxBodyRows) {
-				startRow = Math.min(allBodyRows.length - maxBodyRows, Math.max(0, selectedRowStart - 2));
-			}
-		}
-		const visibleBody = allBodyRows.slice(startRow, startRow + maxBodyRows);
-
-		const lines = [...headerLines];
-		this.rows = [];
-		for (const entry of visibleBody) {
-			if (entry.index !== undefined) this.rows.push({ y: lines.length, index: entry.index });
-			lines.push(entry.line);
-		}
-		if (allBodyRows.length > maxBodyRows) {
-			lines.push(row(`  ${theme.fg("dim", `↕ option ${this.selected + 1}/${this.options.length}`)}`));
-		}
-
-		lines.push(rule());
-		lines.push(row(`  ${theme.fg("dim", "↑↓/1-9/click select · enter confirm · esc cancel")}`));
-		lines.push(theme.fg("borderMuted", `╰${"─".repeat(innerWidth)}╯`));
-
-		const leftPad = Math.max(0, Math.floor((width - panelWidth) / 2));
-		this.panelLeft = leftPad;
-		this.panelRight = leftPad + panelWidth;
-		const padded = leftPad > 0 ? lines.map((line) => " ".repeat(leftPad) + line) : lines;
-
-		this.cacheWidth = width;
-		this.cacheSelected = this.selected;
-		this.cacheRows = terminalRows;
-		this.cacheLines = padded;
-		return padded;
-	}
-
-	private select(index: number): void {
-		const next = Math.max(0, Math.min(this.options.length - 1, index));
-		if (next === this.selected) return;
-		this.selected = next;
-		this.invalidate();
-		this.tui.requestRender();
-	}
-
-	handleInput(data: string): void {
-		if (matchesKey(data, "up") || isPrintable(data, "k")) this.select(this.selected - 1);
-		else if (matchesKey(data, "down") || isPrintable(data, "j")) this.select(this.selected + 1);
-		else if (matchesKey(data, "enter")) this.done(this.options[this.selected]);
-		else if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) this.done(undefined);
-		else {
-			const index = NUMBER_KEYS.findIndex((digit) => isPrintable(data, digit));
-			if (index >= 0 && index < this.options.length) this.done(this.options[index]);
-		}
-	}
-
-	handleMouse(event: TuiMouseEvent): { handled: boolean } | undefined {
-		if (event.type === "wheel" && typeof event.wheelDelta === "number" && event.wheelDelta !== 0) {
-			this.select(this.selected + (event.wheelDelta > 0 ? 1 : -1));
-			return { handled: true };
-		}
-		if (event.type !== "click" || event.button !== "left") return undefined;
-		if (event.x < this.panelLeft || event.x >= this.panelRight) return undefined;
-		const row = this.rows.find((item) => item.y === event.y);
-		if (!row) return undefined;
-		this.done(this.options[row.index]);
-		return { handled: true };
-	}
+function cleanOptions(raw: readonly string[] | undefined): string[] {
+	return (raw ?? [])
+		.filter((option) => typeof option === "string" && optionView(option).label.length > 0)
+		.map((option) => option.trim());
 }
 
-async function ask(
+function normalizeQuestions(params: AskParamsShape): NormalizedQuestion[] {
+	const form = Array.isArray(params.questions) && params.questions.length > 0 ? params.questions : undefined;
+	const raw: NormalizedQuestion[] = form
+		? form.map((item) => ({
+				...(typeof item.id === "string" && item.id.trim() ? { id: item.id.trim() } : {}),
+				question: typeof item.question === "string" ? item.question.trim() : "",
+				options: cleanOptions(item.options),
+				allowOther: item.allowOther !== false && item.allow_other !== false,
+			}))
+		: typeof params.question === "string"
+			? [
+					{
+						question: params.question.trim(),
+						options: cleanOptions(params.options),
+						allowOther: params.allow_other !== false,
+					},
+				]
+			: [];
+	return raw.filter((item) => item.question.length > 0);
+}
+
+function toPanelQuestion(question: NormalizedQuestion): PanelQuestion {
+	return buildQuestion({
+		...(question.id !== undefined ? { id: question.id } : {}),
+		question: question.question,
+		options: question.options,
+		allowOther: question.allowOther,
+	});
+}
+
+async function askSelect(
 	ctx: ExtensionContext,
 	question: string,
-	options: string[],
-	allowOther: boolean,
+	views: PanelQuestion["options"],
 ): Promise<string | undefined> {
-	if (options.length === 0) return ctx.ui.input(question, "Your answer");
-
-	const views: OptionView[] = options.map((raw) => optionView(raw, false));
-	if (allowOther) views.push({ label: OTHER, description: "", isOther: true });
-
-	let picked: OptionView | undefined;
-	if (ctx.mode === "tui") {
-		picked = await ctx.ui.custom<OptionView | undefined>(
-			(tui, theme, _keybindings, done) => new QuestionPanel(tui, theme, question, views, done),
-			{ blocked: { kind: "question", message: question } },
-		);
-	} else {
-		const labels = views.map((view) => (view.description ? `${view.label} — ${view.description}` : view.label));
-		const chosen = await ctx.ui.select(question, labels, { blockedKind: "question" });
-		const idx = chosen ? labels.indexOf(chosen) : -1;
-		picked = idx >= 0 ? views[idx] : undefined;
-	}
+	const labels = views.map((view) => (view.description ? `${view.label} — ${view.description}` : view.label));
+	const chosen = await ctx.ui.select(question, labels, { blockedKind: "question" });
+	const index = chosen ? labels.indexOf(chosen) : -1;
+	const picked = index >= 0 ? views[index] : undefined;
 	if (!picked) return undefined;
-	return picked.isOther ? await ctx.ui.input(question, "Your answer") : picked.label;
+	return picked.isOther ? ctx.ui.input(question, "Your answer") : picked.label;
+}
+
+async function askSequential(ctx: ExtensionContext, questions: NormalizedQuestion[]): Promise<PanelAnswer[] | undefined> {
+	const answers: PanelAnswer[] = [];
+	for (const question of questions) {
+		const panelQuestion = toPanelQuestion(question);
+		const raw =
+			panelQuestion.options.length === 0
+				? await ctx.ui.input(question.question, "Your answer")
+				: await askSelect(ctx, question.question, panelQuestion.options);
+		const answer = raw?.trim();
+		if (!answer) return undefined;
+		answers.push({
+			...(question.id !== undefined ? { id: question.id } : {}),
+			question: question.question,
+			answer,
+		});
+	}
+	return answers;
+}
+
+function dismissedText(): string {
+	return "The user dismissed the question. Ask again only if it blocks progress.";
+}
+
+function headlessText(): string {
+	return "No interactive UI is available. State your assumption explicitly and continue.";
 }
 
 export default function askUser(pi: ExtensionAPI): void {
@@ -247,8 +150,8 @@ export default function askUser(pi: ExtensionAPI): void {
 		name: "ask_user",
 		label: "Ask user",
 		description:
-			"Ask the user one clarifying question. Use options for a quick choice, or omit options for free text. Returns the answer or a cancellation notice.",
-		promptSnippet: "Ask one clarifying question with optional choices",
+			"Ask the user one or more clarifying questions. Use options for a quick choice, omit options for free text, or pass questions for a multi-question form.",
+		promptSnippet: "Ask clarifying questions with optional choices or a multi-question form",
 		promptGuidelines: [
 			"Use ask_user only when a choice materially changes the implementation and the repository cannot answer it.",
 			"Ask one question at a time; batch independent context into the question text.",
@@ -256,36 +159,84 @@ export default function askUser(pi: ExtensionAPI): void {
 		],
 		parameters: AskParams,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const options = (params.options ?? [])
-				.filter((option) => optionView(option).label.length > 0)
-				.map((option) => option.trim());
-			const details = { question: params.question, options, answer: undefined as string | undefined };
+			const rawParams = params as AskParamsShape;
+			const isForm = Array.isArray(rawParams.questions) && rawParams.questions.length > 0;
+			const questions = normalizeQuestions(rawParams);
+			if (questions.length === 0) {
+				return {
+					content: [{ type: "text", text: "ask_user requires a question or a non-empty questions list." }],
+					details: { question: "", options: [], answer: undefined as string | undefined },
+				};
+			}
+
+			const formDetails = questions.map((question) => ({
+				...(question.id !== undefined ? { id: question.id } : {}),
+				question: question.question,
+				options: question.options,
+				allowOther: question.allowOther,
+			}));
 
 			if (!ctx.hasUI) {
 				return {
-					content: [
-						{
-							type: "text",
-							text: "No interactive UI is available. State your assumption explicitly and continue.",
-						},
-					],
-					details,
+					content: [{ type: "text", text: headlessText() }],
+					details: isForm
+						? { questions: formDetails, answers: undefined as PanelAnswer[] | undefined }
+						: { question: questions[0].question, options: questions[0].options, answer: undefined as string | undefined },
 				};
 			}
 
-			const answer = await ask(ctx, params.question, options, params.allow_other !== false);
+			let answers: PanelAnswer[] | undefined;
+			const singleFreeText = !isForm && questions.length === 1 && questions[0].options.length === 0;
+			if (singleFreeText) {
+				const raw = await ctx.ui.input(questions[0].question, "Your answer");
+				const answer = raw?.trim();
+				answers = answer ? [{ question: questions[0].question, answer }] : undefined;
+			} else if (ctx.mode === "tui") {
+				const panelQuestions = questions.map(toPanelQuestion);
+				const result = await ctx.ui.custom<PanelResult | undefined>(
+					(tui, theme, _keybindings, done) => new QuestionPanel(tui, theme, panelQuestions, done),
+					{ blocked: { kind: "question", message: panelQuestions.map((question) => question.question).join("\n\n") } },
+				);
+				answers = result?.answers;
+			} else {
+				answers = await askSequential(ctx, questions);
+			}
 
-			if (!answer?.trim()) {
+			const completed = (answers ?? [])
+				.map((item) => ({
+					...(item.id !== undefined ? { id: item.id } : {}),
+					question: item.question,
+					answer: item.answer.trim(),
+				}))
+				.filter((item) => item.answer.length > 0);
+
+			if (completed.length !== questions.length) {
 				return {
-					content: [{ type: "text", text: "The user dismissed the question. Ask again only if it blocks progress." }],
-					details,
+					content: [{ type: "text", text: dismissedText() }],
+					details: isForm
+						? { questions: formDetails, answers: undefined as PanelAnswer[] | undefined }
+						: { question: questions[0].question, options: questions[0].options, answer: undefined as string | undefined },
 				};
 			}
 
-			details.answer = answer.trim();
+			for (const item of completed) {
+				saveAskDecision(pi, { question: item.question, answer: item.answer });
+			}
+
+			if (!isForm) {
+				const answer = completed[0].answer;
+				return {
+					content: [{ type: "text", text: `User answered: ${answer}` }],
+					details: { question: questions[0].question, options: questions[0].options, answer },
+				};
+			}
+
+			const text = `User answered:\n${completed
+				.map((item, index) => `${index + 1}. ${item.question} → ${item.answer}`)
+				.join("\n")}`;
 			return {
-				content: [{ type: "text", text: `User answered: ${details.answer}` }],
-				details,
+				content: [{ type: "text", text }],
+				details: { questions: formDetails, answers: completed },
 			};
 		},
 	});

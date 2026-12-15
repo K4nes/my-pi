@@ -6,8 +6,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import {
-	emptyResult,
 	renderCompactCall,
+	renderCompactResult,
 	renderExpandedCall,
 	renderExpandedResult,
 	resolveToolExpanded,
@@ -29,12 +29,19 @@ let restorePatches: (() => void) | undefined;
 let patchModule: typeof import("./compact-thinking.ts") | undefined;
 let ui: ExtensionContext["ui"] | undefined;
 
+const PATCH_NAMES = ["skill", "thinking", "tool"] as const;
+
 function ensurePatchesInstalled(): void {
 	if (restorePatches || !patchModule) return;
-	const problems = patchModule.probe();
-	if (problems.length > 0) {
-		notice = `tool rows off: Pi ${VERSION} is missing ${problems.map((problem) => problem.id).join(", ")}.`;
+	const probe = patchModule.probePatches();
+	const failed = PATCH_NAMES.filter((name) => !probe[name].ok);
+	const problems = failed.flatMap((name) => probe[name].problems.map((problem) => problem.id));
+	if (failed.length === PATCH_NAMES.length) {
+		notice = `tool rows off: Pi ${VERSION} is missing ${problems.join(", ")}.`;
 		return;
+	}
+	if (failed.length > 0) {
+		notice = `tool rows: Pi ${VERSION} skipped ${failed.join(", ")} patch${failed.length === 1 ? "" : "es"} (missing ${problems.join(", ")}).`;
 	}
 	restorePatches = patchModule.install({
 		onFallback: (detail) => {
@@ -82,7 +89,7 @@ export default async function toolRows(pi: ExtensionAPI): Promise<void> {
 				if (resolveToolExpanded(context.toolCallId, context.expanded)) {
 					return renderExpandedResult(result, options, theme, context, base);
 				}
-				return emptyResult(context);
+				return renderCompactResult(toolName, result, options, theme, context);
 			},
 		};
 	};
