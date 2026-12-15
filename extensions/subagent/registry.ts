@@ -3,7 +3,18 @@ import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { AGENT_NAMES, PROFILES } from "./config.ts";
 
-export const TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
+export const TOOL_NAMES = [
+	"read",
+	"bash",
+	"edit",
+	"write",
+	"grep",
+	"find",
+	"ls",
+	"web_search",
+	"web_fetch",
+] as const;
+export const WEB_TOOL_NAMES = ["web_search", "web_fetch"] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
 export type AgentSource = "builtin" | "user" | "pstack";

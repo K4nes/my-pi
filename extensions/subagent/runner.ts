@@ -1,10 +1,10 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import type { Usage as PiUsage } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { type AgentName, loadConfigs, maxConcurrency, type Profile } from "./config.ts";
-import { loadAgents } from "./registry.ts";
+import { loadAgents, WEB_TOOL_NAMES } from "./registry.ts";
 
 export interface Usage {
 	input: number;
@@ -72,6 +72,14 @@ export function invocation(args: string[]): { command: string; args: string[] } 
 	return { command: process.execPath, args };
 }
 
+/** Extensions the child must load explicitly because `--no-extensions` skips discovery. */
+export function webExtensionPaths(profile: Profile): string[] {
+	const needsWeb = profile.tools.some((tool) => (WEB_TOOL_NAMES as readonly string[]).includes(tool));
+	if (!needsWeb) return [];
+	const path = join(getAgentDir(), "extensions", "web", "index.ts");
+	return existsSync(path) ? [path] : [];
+}
+
 /**
  * Build CLI arguments for the child Pi process. The prompt itself is piped via
  * stdin rather than passed in argv to avoid `E2BIG` on large diffs and leaking
@@ -97,6 +105,7 @@ export function childArgs(
 		"--append-system-prompt",
 		systemPrompt,
 	];
+	for (const path of webExtensionPaths(profile)) args.push("--extension", path);
 	if (model) args.push("--model", model);
 	if (thinking) args.push("--thinking", thinking);
 	return args;

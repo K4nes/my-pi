@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,6 +11,8 @@ import {
 	serializeAgentDefinition,
 	writeAgentDefinition,
 } from "../extensions/subagent/registry.ts";
+import { childArgs, webExtensionPaths } from "../extensions/subagent/runner.ts";
+import type { Profile } from "../extensions/subagent/config.ts";
 
 function definition(overrides: Record<string, string> = {}): string {
 	const meta = {
@@ -34,7 +36,45 @@ test("registry: builtins come from the four profiles", () => {
 	);
 	assert.equal(builtins.find((agent) => agent.name === "reviewer")?.diff, true);
 	assert.equal(builtins.find((agent) => agent.name === "worker")?.writes, true);
-	assert.equal(builtins.find((agent) => agent.name === "scout")?.writes, false);
+	const scout = builtins.find((agent) => agent.name === "scout");
+	assert.equal(scout?.writes, false);
+	assert.deepEqual(scout?.tools, ["read", "grep", "find", "ls", "web_search", "web_fetch"]);
+});
+
+test("registry: accepts web tools on user agents", () => {
+	const parsed = parseAgentDefinition(definition({ tools: "[read, web_search, web_fetch]" }), "/tmp/x.md");
+	assert.deepEqual(parsed.agent?.tools, ["read", "web_search", "web_fetch"]);
+});
+
+test("subagent: child process loads the web extension only when the profile lists web tools", () => {
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	const dir = mkdtempSync(join(tmpdir(), "subagent-web-"));
+	process.env.PI_CODING_AGENT_DIR = dir;
+	try {
+		const webPath = join(dir, "extensions", "web", "index.ts");
+		const profile = (tools: string[]): Profile => ({
+			description: "test",
+			tools,
+			writes: false,
+			systemPrompt: "test",
+		});
+		assert.deepEqual(webExtensionPaths(profile(["read", "web_search"])), []);
+		mkdirSync(join(dir, "extensions", "web"), { recursive: true });
+		writeFileSync(webPath, "export default function web() {}\n");
+		assert.deepEqual(webExtensionPaths(profile(["read", "web_search"])), [webPath]);
+		assert.deepEqual(webExtensionPaths(profile(["read", "grep"])), []);
+
+		const withWeb = childArgs(profile(["read", "web_fetch"]), "prompt", undefined, undefined);
+		const flag = withWeb.indexOf("--extension");
+		assert.ok(flag >= 0);
+		assert.equal(withWeb[flag + 1], webPath);
+		assert.equal(withWeb.includes("read,web_fetch"), true);
+
+		const withoutWeb = childArgs(profile(["read", "grep"]), "prompt", undefined, undefined);
+		assert.equal(withoutWeb.includes("--extension"), false);
+	} finally {
+		process.env.PI_CODING_AGENT_DIR = previous;
+	}
 });
 
 test("registry: parses a user agent", () => {

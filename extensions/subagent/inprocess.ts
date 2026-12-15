@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentResult } from "./runner.ts";
-import { prepareTask } from "./runner.ts";
+import { prepareTask, webExtensionPaths } from "./runner.ts";
 import type { AsyncTaskSpec, Launch } from "./async.ts";
 import { THINKING_LEVELS } from "./config.ts";
 
@@ -113,12 +113,14 @@ async function runInProcess(
 		cwd: task.cwd,
 		agentDir: getAgentDir(),
 		noExtensions: true,
+		additionalExtensionPaths: webExtensionPaths(task.profile),
 		noSkills: true,
 		noPromptTemplates: true,
 		noThemes: true,
 		noContextFiles: true,
 		systemPrompt: task.systemPrompt,
 	});
+	await loader.reload();
 	let session: AgentSession;
 	try {
 		session = (

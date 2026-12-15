@@ -152,6 +152,11 @@ async function showMainPanel(
 
 const TOOL_PRESETS: Array<{ label: string; tools: AgentDefinition["tools"]; writes: boolean }> = [
 	{ label: "read-only: read, grep, find, ls", tools: ["read", "grep", "find", "ls"], writes: false },
+	{
+		label: "read-only + web: read, grep, find, ls, web_search, web_fetch",
+		tools: ["read", "grep", "find", "ls", "web_search", "web_fetch"],
+		writes: false,
+	},
 	{ label: "full access: read, bash, edit, write, grep, find, ls", tools: ["read", "bash", "edit", "write", "grep", "find", "ls"], writes: true },
 ];
 

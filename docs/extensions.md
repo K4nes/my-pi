@@ -157,12 +157,13 @@ would fill your chat with a lot of text.
 
 | Agent | Tools | Use it for |
 | --- | --- | --- |
-| `scout` | read only | Finds the files and symbols that matter. |
+| `scout` | read only + web | Finds the files, symbols, and external references that matter. |
 | `planner` | read only | Turns a task into a numbered plan. |
 | `worker` | all tools | Changes files and runs checks. |
 | `reviewer` | read only | Reads a diff and reports defects. |
 
 - `scout`, `planner`, and `reviewer` cannot change files.
+- `scout` and user agents that list `web_search` or `web_fetch` load the `web/` extension in their child session even though other extensions stay off. MCP namespaces such as `mcp__executor` remain parent-only.
 - Up to four read-only tasks run in parallel; any batch containing a `worker`
   runs sequentially so readers never observe half-written files.
 - Prompts are piped over `stdin` and progress streams live as tools run.

@@ -37,10 +37,10 @@ export interface Profile {
 export const PROFILES: Record<AgentName, Profile> = {
 	scout: {
 		description: "Read-only codebase scout; maps files, symbols, and relevant context",
-		tools: ["read", "grep", "find", "ls"],
+		tools: ["read", "grep", "find", "ls", "web_search", "web_fetch"],
 		writes: false,
 		systemPrompt:
-			"You are a read-only code scout. Inspect the repository with read, grep, find, and ls. Do not modify files and do not ask for permission to read. Return a compact map of the relevant files and symbols, with concrete paths and line references. No preamble.",
+			"You are a read-only code scout. Inspect the repository with read, grep, find, and ls. Use web_search and web_fetch for external references when the task needs them. Do not modify files and do not ask for permission to read. Return a compact map of the relevant files and symbols, with concrete paths and line references. No preamble.",
 	},
 	planner: {
 		description: "Read-only planner; turns a task into an ordered implementation plan",
